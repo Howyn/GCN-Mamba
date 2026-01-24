@@ -6,10 +6,11 @@ Human Action Recognition (HAR) has seen significant advancements with Graph Conv
 
 
 
-## Framework
-![image](https://github.com/acvai/tree/main/images/framework.PNG)
 
-Figure 2: Framework of the proposed end-to-end Semantics-Guided Neural Network (SGN). It consists of a joint-level module and a frame-level module. In DR, we learn the dynamics representation of a joint by fusing the position and velocity information of a joint. Two types of semantics, i.e., joint type and frame index, are incorporated into the joint-level module and the frame-level module, respectively. To model the dependencies of joints in the joint-level module, we use three GCN layers. To model the dependencies of frames, we use two CNN layers.
+## Framework
+![GCN-Mamba Framework](images/framework.PNG)
+
+Fig. 1: Architecture of the proposed end-to-end GCN-Mamba model, featuring a single stream composed of multiple spatio- temporal GCN-Mamba blocks. The Embed module captures joint dynamics by combining positional (Pos) and velocity (Vel) information. 
 
 ## Prerequisites
 The code is built with the following libraries:
