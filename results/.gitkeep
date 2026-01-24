@@ -1,0 +1,4 @@
+# Ignore all contents of data folder
+results/*
+# But don't ignore the .gitkeep file
+!.gitkeep
