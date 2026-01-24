@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau, MultiStepLR
-from model_Mamba import SGN
+from model_Mamba import GCN_Mamba
 from data import NTUDataLoaders, AverageMeter
 import fit
 from util import make_dir, get_num_classes
@@ -23,7 +23,7 @@ from util import make_dir, get_num_classes
 parser = argparse.ArgumentParser(description='Skeleton-Based Action Recgnition')
 fit.add_fit_args(parser)
 parser.set_defaults(
-    network='SGN_NTU120',
+    network='GCN_Mamba_NTU120',
     dataset = 'NTU120',
     case = 0,
     batch_size=32,
@@ -42,7 +42,7 @@ args = parser.parse_args()
 def main():
 
     args.num_classes = get_num_classes(args.dataset)
-    model = SGN(args.num_classes, args.dataset, args.seg, args)
+    model = GCN_Mamba(args.num_classes, args.dataset, args.seg, args)
 
     total = get_n_params(model)
     print(model)
@@ -147,7 +147,7 @@ def main():
 
     ### Test
     args.train = 0
-    model = SGN(args.num_classes, args.dataset, args.seg, args)
+    model = GCN_Mamba(args.num_classes, args.dataset, args.seg, args)
     model = model.cuda()
     test(test_loader, model, checkpoint, lable_path, pred_path)
 

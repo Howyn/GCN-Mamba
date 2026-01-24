@@ -7,9 +7,9 @@ import math
 from mamba_ssm import Mamba
 
 
-class SGN(nn.Module):
+class GCN_Mamba(nn.Module):
     def __init__(self, num_classes, dataset, seg, args, bias = True):
-        super(SGN, self).__init__()
+        super(GCN_Mamba, self).__init__()
 
         self.dim1 = 256
         self.dataset = dataset
@@ -217,7 +217,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Skeleton-Based Action Recgnition')
     #	fit.add_fit_args(parser)
     parser.set_defaults(
-        network='SGN',
+        network='GCN_Mamba',
         dataset = 'NTU',
         case = 0,
         batch_size=bs, #64,
@@ -235,7 +235,7 @@ if __name__ == '__main__':
 
 
     args.num_classes = 60
-    model = SGN(args.num_classes, args.dataset, args.seg, args)
+    model = GCN_Mamba(args.num_classes, args.dataset, args.seg, args)
 
     x = torch.randn(bs, t, v*c)
     input_size = (bs, t, v*c)
