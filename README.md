@@ -40,9 +40,9 @@ We use the dataset of NTU60 RGB+D as an example for description. We need to firs
 
 ```bash
 # For the CS setting
-python  main.py --network impSGNv2 --train 1 --case 0
+python  main.py --network GCN_Mamba --train 1 --case 0
 # For the CV setting
-python  main.py --network impSGNv2 --train 1 --case 1
+python  main.py --network GCN_Mamba --train 1 --case 1
 ```
 
 ## Testing
@@ -50,9 +50,9 @@ python  main.py --network impSGNv2 --train 1 --case 1
 - Test the pre-trained models (./results/NTU/SGN/)
 ```bash
 # For the CS setting
-python  main.py --network impSGNv2 --train 0 --case 0
+python  main.py --network GCN_Mamba --train 0 --case 0
 # For the CV setting
-python  main.py --network impSGNv2 --train 0 --case 1
+python  main.py --network GCN_Mamba --train 0 --case 1
 ```
 
 ## Reference
