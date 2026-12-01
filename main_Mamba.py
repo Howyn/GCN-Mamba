@@ -4,18 +4,14 @@ import argparse
 import time
 import shutil
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = '0'
 import os.path as osp
 import csv
 import numpy as np
 
-np.random.seed(1337)
-
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau, MultiStepLR
-from model_Mamba import GCN_Mamba
+from torch.optim.lr_scheduler import MultiStepLR
 from data import NTUDataLoaders, AverageMeter
 import fit
 from util import make_dir, get_num_classes
@@ -37,9 +33,26 @@ parser.set_defaults(
     train = 1,
     seg = 20,
     )
-args = parser.parse_args()
+parser.add_argument('--data-path', help='SGN H5 or CTR-GCN NTU60 X-Sub NPZ')
+parser.add_argument('--checkpoint', help='Path for the best checkpoint (or weights to test)')
+parser.add_argument('--test-batch-size', type=int, default=32, help='Source clips per five-view test batch')
+parser.add_argument('--seed', type=int, default=1337)
 
-def main():
+
+def main(args):
+    if not torch.cuda.is_available():
+        raise SystemExit('GCN-Mamba requires CUDA with a working mamba_ssm installation.')
+    from model_Mamba import GCN_Mamba
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    save_path = os.path.join(make_dir(args.dataset), args.network)
+    os.makedirs(save_path, exist_ok=True)
+    checkpoint = args.checkpoint or osp.join(save_path, '%s_best.pth' % args.case)
+    lable_path = osp.join(save_path, '%s_lable.txt' % args.case)
+    pred_path = osp.join(save_path, '%s_pred.txt' % args.case)
+    if not args.train and not osp.isfile(checkpoint):
+        raise SystemExit(f'Checkpoint not found: {checkpoint}')
 
     args.num_classes = get_num_classes(args.dataset)
     model = GCN_Mamba(args.num_classes, args.dataset, args.seg, args)
@@ -49,53 +62,43 @@ def main():
     print('The number of parameters: ', total)
     print('The modes is:', args.network)
 
-    if torch.cuda.is_available():
-        print('It is using GPU!')
-        model = model.cuda()
-    ###### added:
-    print('******** \n', args, '\n********** \n')	
-	
+    model = model.cuda()
+    print('******** \n', args, '\n********** \n')
+    ntu_loaders = NTUDataLoaders(args.dataset, args.case, seg=args.seg, data_path=args.data_path)
+    test_loader = ntu_loaders.get_test_loader(args.test_batch_size, args.workers, drop_last=False)
+    if not args.train:
+        test(test_loader, model, checkpoint, lable_path, pred_path)
+        return
+
     criterion = LabelSmoothingLoss(args.num_classes, smoothing=0.1).cuda()
     optimizer = optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     if args.monitor == 'val_acc':
         mode = 'max'
         monitor_op = np.greater
-        best = -np.Inf
+        best = -float('inf')
         str_op = 'improve'
     elif args.monitor == 'val_loss':
         mode = 'min'
         monitor_op = np.less
-        best = np.Inf
+        best = float('inf')
         str_op = 'reduce'
 
     scheduler = MultiStepLR(optimizer, milestones=[80, 110, 130], gamma=0.1)
     # Data loading
-    ntu_loaders = NTUDataLoaders(args.dataset, args.case, seg=args.seg)
     train_loader = ntu_loaders.get_train_loader(args.batch_size, args.workers)
-    val_loader = ntu_loaders.get_val_loader(args.batch_size, args.workers)
+    val_loader = ntu_loaders.get_val_loader(args.batch_size, args.workers, drop_last=False)
     train_size = ntu_loaders.get_train_size()
     val_size = ntu_loaders.get_val_size()
 
 
-    test_loader = ntu_loaders.get_test_loader(32, args.workers)
-
     print('Train on %d samples, validate on %d samples' % (train_size, val_size))
 
     best_epoch = 0
-    output_dir = make_dir(args.dataset)
-
-    save_path = os.path.join(output_dir, args.network)
-    if not os.path.exists(save_path):
-        os.makedirs(save_path)
-
-    checkpoint = osp.join(save_path, '%s_best.pth' % args.case)
+    os.makedirs(osp.dirname(osp.abspath(checkpoint)), exist_ok=True)
     earlystop_cnt = 0
     csv_file = osp.join(save_path, '%s_log.csv' % args.case)
     log_res = list()
-
-    lable_path = osp.join(save_path, '%s_lable.txt'% args.case)
-    pred_path = osp.join(save_path, '%s_pred.txt' % args.case)
 
     # Training
     if args.train ==1:
@@ -104,7 +107,7 @@ def main():
             print(epoch, optimizer.param_groups[0]['lr'])
 
             t_start = time.time()
-            train_loss, train_acc = train(train_loader, model, criterion, optimizer, epoch)
+            train_loss, train_acc = train(train_loader, model, criterion, optimizer, epoch, args.print_freq)
             val_loss, val_acc = validate(val_loader, model, criterion)
             log_res += [[train_loss, train_acc.cpu().numpy(),\
                          val_loss, val_acc.cpu().numpy()]]
@@ -113,11 +116,7 @@ def main():
                   'Train: loss {:.4f}\taccu {:.4f}\tValid: loss {:.4f}\taccu {:.4f}'
                   .format(epoch + 1, time.time() - t_start, train_loss, train_acc, val_loss, val_acc))
 
-            current = val_loss if mode == 'min' else val_acc
-
-            ####### store tensor in cpu
-            current = current.cpu()
-
+            current = float(val_loss if mode == 'min' else val_acc)
             if monitor_op(current, best):
                 print('Epoch %d: %s %sd from %.4f to %.4f, '
                       'saving model to %s'
@@ -146,34 +145,33 @@ def main():
         print('Save train and validation log into into %s' % csv_file)
 
     ### Test
-    args.train = 0
-    model = GCN_Mamba(args.num_classes, args.dataset, args.seg, args)
-    model = model.cuda()
     test(test_loader, model, checkpoint, lable_path, pred_path)
 
 
-def train(train_loader, model, criterion, optimizer, epoch):
+def train_batch(inputs, target, model, criterion, optimizer):
+    logits = model(inputs.cuda())
+    target = target.cuda()
+    loss = criterion(logits, target)
+    acc = accuracy(logits.detach(), target)[0]
+    loss_value = loss.item()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    return loss_value, acc
+
+
+def train(train_loader, model, criterion, optimizer, epoch, print_freq):
     losses = AverageMeter()
     acces = AverageMeter()
     model.train()
 
     for i, (inputs, target) in enumerate(train_loader):
 
-        output = model(inputs.cuda())
-        target = target.cuda()				#async = True
-        loss = criterion(output, target)
+        loss, acc = train_batch(inputs, target, model, criterion, optimizer)
+        losses.update(loss, inputs.size(0))
+        acces.update(acc, inputs.size(0))
 
-        # measure accuracy and record loss
-        acc = accuracy(output.data, target)
-        losses.update(loss.item(), inputs.size(0))
-        acces.update(acc[0], inputs.size(0))
-
-        # backward
-        optimizer.zero_grad()  # clear gradients out before each mini-batch
-        loss.backward()
-        optimizer.step()
-
-        if (i + 1) % args.print_freq == 0:
+        if (i + 1) % print_freq == 0:
             print('Epoch-{:<3d} {:3d} batches\t'
                   'loss {loss.val:.4f} ({loss.avg:.4f})\t'
                   'accu {acc.val:.3f} ({acc.avg:.3f})'.format(
@@ -202,10 +200,15 @@ def validate(val_loader, model, criterion):
     return losses.avg, acces.avg
 
 
+def load_model_weights(model, checkpoint):
+    weights = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    model.load_state_dict(weights.get('state_dict', weights), strict=True)
+
+
 def test(test_loader, model, checkpoint, lable_path, pred_path):
     acces = AverageMeter()
     # load learnt model that obtained best performance on validation set
-    model.load_state_dict(torch.load(checkpoint)['state_dict'])
+    load_model_weights(model, checkpoint)
     model.eval()
 
     label_output = list()
@@ -222,7 +225,7 @@ def test(test_loader, model, checkpoint, lable_path, pred_path):
         pred_output.append(output.cpu().numpy())
 
         acc = accuracy(output.data, target.cuda())				#async=True
-        acces.update(acc[0], inputs.size(0))
+        acces.update(acc[0], target.size(0))
 
 
     label_output = np.concatenate(label_output, axis=0)
@@ -230,8 +233,8 @@ def test(test_loader, model, checkpoint, lable_path, pred_path):
     pred_output = np.concatenate(pred_output, axis=0)
     np.savetxt(pred_path, pred_output, fmt='%f')
 
-    print('Test: accuracy {:.3f}, time: {:.2f}s'
-          .format(acces.avg, time.time() - t_start))
+    print('Test: accuracy {:.3f}, clips: {}, time: {:.2f}s'
+          .format(acces.avg, acces.count, time.time() - t_start))
 
 
 def accuracy(output, target):
@@ -274,5 +277,5 @@ class LabelSmoothingLoss(nn.Module):
         return torch.mean(torch.sum(-true_dist * pred, dim=self.dim))
 
 if __name__ == '__main__':
-    main()
+    main(parser.parse_args())
     

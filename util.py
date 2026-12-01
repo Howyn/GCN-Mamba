@@ -1,12 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 import os
-import csv
-import numpy as np
-import matplotlib.pyplot as plt
-import torch.nn as nn
-import torch
-import os.path as osp
 
 def make_dir(dataset):
     if dataset == 'NTU':

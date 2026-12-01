@@ -1,21 +1,59 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 from torch.utils.data import Dataset, DataLoader
-import os
 import torch
 import numpy as np
-import h5py
-import random
 import os.path as osp
-import sys
-from six.moves import xrange
-import math
-import scipy.misc
-if sys.version_info[0] == 2:
-    import cPickle as pickle
-else:
-    import pickle
-# from sklearn.model_selection import train_test_split    #this line causes: # import matplotlib.pyplot as pltImportError: dynamic module does not define module export function (PyInit_ckdtree)
+from pathlib import Path
+
+
+NTU60_TRAIN_SUBJECTS = (1, 2, 4, 5, 8, 9, 13, 14, 15, 16,
+                        17, 18, 19, 25, 27, 28, 31, 34, 35, 38)
+
+
+def load_ntu60_cs_npz(path, audit=False):
+    """Read SGN-compatible CTR-GCN coordinates in their original order."""
+    stats = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
+    subjects = np.loadtxt(stats / 'performer.txt', dtype=int)
+    labels = np.loadtxt(stats / 'label.txt', dtype=int) - 1
+    train_subjects = NTU60_TRAIN_SUBJECTS
+    test_subjects = sorted(set(subjects) - set(train_subjects))
+
+    splits = []
+    with np.load(path, allow_pickle=False) as archive:
+        for split, split_subjects in (('train', train_subjects), ('test', test_subjects)):
+            # The CTR-GCN generator concatenates file indices in subject-ID order.
+            expected = np.concatenate([labels[subjects == subject] for subject in split_subjects])
+            y = archive[f'y_{split}']
+            if (y.shape != (len(expected), 60) or not np.all((y == 0) | (y == 1))
+                    or not np.all(y.sum(axis=1) == 1) or not np.array_equal(y.argmax(1), expected)):
+                raise ValueError(f'{split}: expected official X-Sub one-hot labels in CTR-GCN generator order')
+
+            x = archive[f'x_{split}']
+            if x.shape != (len(expected), 300, 150) or x.dtype != np.float32:
+                raise ValueError(f'{split}: expected float32 [{len(expected)}, 300, 150], got {x.shape} {x.dtype}')
+            if audit:
+                audit_coordinates(x, split)
+            splits.extend((x, expected))
+    return tuple(splits)
+
+
+def audit_coordinates(x, split):
+    two_person = 0
+    interior_gaps = 0
+    for start in range(0, len(x), 256):
+        block = x[start:start + 256]
+        if not np.isfinite(block).all():
+            raise ValueError(f'{split}: non-finite coordinates near index {start}')
+        present = np.any(block.reshape(-1, 300, 2, 25, 3) != 0, axis=(3, 4))
+        frames = present.any(axis=2)
+        if not frames.any(axis=1).all():
+            raise ValueError(f'{split}: empty skeleton near index {start}')
+        two_person += int(present.any(axis=1).all(axis=1).sum())
+        last = 300 - np.argmax(frames[:, ::-1], axis=1)
+        interior_gaps += int((~frames & (np.arange(300) < last[:, None])).any(axis=1).sum())
+    print(f'NPZ {split}: shape={x.shape} dtype={x.dtype} labels_match_xsub_order=true '
+          f'two_person_samples={two_person} samples_with_zero_frames_before_end={interior_gaps}', flush=True)
 
 
 class NTUDataset(Dataset):
@@ -30,12 +68,12 @@ class NTUDataset(Dataset):
         return [self.x[index], int(self.y[index])]
 
 class NTUDataLoaders(object):
-    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30):
+    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None):
         self.dataset = dataset
         self.case = case
         self.aug = aug
         self.seg = seg
-        self.create_datasets()
+        self.create_datasets(data_path)
         self.train_set = NTUDataset(self.train_X, self.train_Y)
         self.val_set = NTUDataset(self.val_X, self.val_Y)
         self.test_set = NTUDataset(self.test_X, self.test_Y)
@@ -50,21 +88,15 @@ class NTUDataLoaders(object):
                               shuffle=True, num_workers=num_workers,
                               collate_fn=self.collate_fn_fix_train, pin_memory=True, drop_last=True)
 
-    def get_val_loader(self, batch_size, num_workers):
-        if self.dataset == 'NTU' or self.dataset == 'kinetics' or self.dataset == 'NTU120':
-            return DataLoader(self.val_set, batch_size=batch_size,
-                              shuffle=False, num_workers=num_workers,
-                              collate_fn=self.collate_fn_fix_val, pin_memory=True, drop_last=True)
-        else:
-            return DataLoader(self.val_set, batch_size=batch_size,
-                              shuffle=False, num_workers=num_workers,
-                              collate_fn=self.collate_fn_fix_val, pin_memory=True, drop_last=True)
+    def get_val_loader(self, batch_size, num_workers, drop_last=True):
+        return DataLoader(self.val_set, batch_size=batch_size, shuffle=False, num_workers=num_workers,
+                          collate_fn=self.collate_fn_fix_val, pin_memory=True, drop_last=drop_last)
 
 
-    def get_test_loader(self, batch_size, num_workers):
+    def get_test_loader(self, batch_size, num_workers, drop_last=True):
         return DataLoader(self.test_set, batch_size=batch_size,
                           shuffle=False, num_workers=num_workers,
-                          collate_fn=self.collate_fn_fix_test, pin_memory=True, drop_last=True)
+                          collate_fn=self.collate_fn_fix_test, pin_memory=True, drop_last=drop_last)
 
     def get_train_size(self):
         return len(self.train_Y)
@@ -75,7 +107,17 @@ class NTUDataLoaders(object):
     def get_test_size(self):
         return len(self.test_Y)
 
-    def create_datasets(self):
+    def create_datasets(self, data_path=None):
+        if data_path is not None and str(data_path).lower().endswith('.npz'):
+            if (self.dataset, self.case) != ('NTU', 0):
+                raise ValueError('The CTR-GCN NPZ adapter requires NTU60 X-Sub (--case 0)')
+            self.metric = 'CS'
+            self.train_X, self.train_Y, self.test_X, self.test_Y = load_ntu60_cs_npz(data_path)
+            self.val_X, self.val_Y = self.test_X, self.test_Y
+            return
+
+        import h5py
+
         if self.dataset == 'NTU':
             if self.case ==0:
                 self.metric = 'CS'
@@ -91,14 +133,13 @@ class NTUDataLoaders(object):
             path = osp.join('./data/ntu120', 'NTU_' + self.metric + '.h5')
 
 
-        f = h5py.File(path , 'r')
-        self.train_X = f['x'][:]
-        self.train_Y = np.argmax(f['y'][:],-1)
-        self.val_X = f['valid_x'][:]
-        self.val_Y = np.argmax(f['valid_y'][:], -1)
-        self.test_X = f['test_x'][:]
-        self.test_Y = np.argmax(f['test_y'][:], -1)
-        f.close()
+        with h5py.File(data_path or path, 'r') as f:
+            self.train_X = f['x'][:]
+            self.train_Y = np.argmax(f['y'][:], -1)
+            self.val_X = f['valid_x'][:]
+            self.val_Y = np.argmax(f['valid_y'][:], -1)
+            self.test_X = f['test_x'][:]
+            self.test_Y = np.argmax(f['test_y'][:], -1)
 
         ## Combine the training data and validation data togehter as ST-GCN
         self.train_X = np.concatenate([self.train_X, self.val_X], axis=0)
