@@ -47,11 +47,11 @@ python main_Mamba.py --train 0 --case 0 --seg 20 --checkpoint /path/to/0_best.pt
 
 ## AutoDL acceptance with CTR-GCN NTU60 X-Sub
 
-Run from the updated repository root. The adapter reads the original NPZ in place. It expects the NTU60 X-Sub generator's order and split sizes of 40,091 and 16,487. The coordinates occupy about 9.5 GiB of host RAM before worker and process overhead. The smoke check runs one optimizer update and one five-view test batch.
+Run from the updated repository root. The adapter reads the original NPZ in place, pairing each coordinate row with its stored label. It checks split sizes of 40,091 and 16,487, one-hot encoding, and the official per-class counts in each split. The audit reports label order separately. Verifying individual subject membership requires sample IDs or a generation manifest. The coordinates occupy about 9.5 GiB of host RAM before worker and process overhead. The smoke check runs one optimizer update and one five-view test batch.
 
 ```bash
 PY=/root/autodl-tmp/venv-ctr-infer/bin/python
-NPZ=/root/autodl-tmp/ctr-gcn/data/ntu/NTU60_CS.npz
+NPZ=/root/autodl-tmp/ntu60/ntu/NTU60_CS.npz
 export CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0
 RUN=$(mktemp -d /root/autodl-tmp/gcn-mamba-check.XXXXXX)
 set -o pipefail

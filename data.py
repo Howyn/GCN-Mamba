@@ -19,23 +19,56 @@ def load_ntu60_cs_npz(path, audit=False):
     train_subjects = NTU60_TRAIN_SUBJECTS
     test_subjects = sorted(set(subjects) - set(train_subjects))
 
-    splits = []
+    split_labels = {}
     with np.load(path, allow_pickle=False) as archive:
         for split, split_subjects in (('train', train_subjects), ('test', test_subjects)):
-            # The CTR-GCN generator concatenates file indices in subject-ID order.
-            expected = np.concatenate([labels[subjects == subject] for subject in split_subjects])
-            y = archive[f'y_{split}']
-            if (y.shape != (len(expected), 60) or not np.all((y == 0) | (y == 1))
-                    or not np.all(y.sum(axis=1) == 1) or not np.array_equal(y.argmax(1), expected)):
-                raise ValueError(f'{split}: expected official X-Sub one-hot labels in CTR-GCN generator order')
+            required = (f'x_{split}', f'y_{split}')
+            missing = [key for key in required if key not in archive.files]
+            if missing:
+                raise ValueError(f'{split}: missing NPZ keys {missing}; available keys: {archive.files}')
+            in_file_order = labels[np.isin(subjects, split_subjects)]
+            by_subject = np.concatenate([labels[subjects == subject] for subject in split_subjects])
+            y, order = validate_xsub_labels(archive[f'y_{split}'], split, in_file_order, by_subject)
+            split_labels[split] = y
+            if audit:
+                print(f'NPZ {split}: labels={len(y)} class_counts_match_xsub=true '
+                      f'label_order={order} sample_ids=unavailable', flush=True)
 
+        splits = []
+        for split, y in split_labels.items():
             x = archive[f'x_{split}']
-            if x.shape != (len(expected), 300, 150) or x.dtype != np.float32:
-                raise ValueError(f'{split}: expected float32 [{len(expected)}, 300, 150], got {x.shape} {x.dtype}')
+            if x.shape != (len(y), 300, 150) or x.dtype != np.float32:
+                raise ValueError(f'{split}: expected float32 [{len(y)}, 300, 150], got {x.shape} {x.dtype}')
             if audit:
                 audit_coordinates(x, split)
-            splits.extend((x, expected))
+            splits.extend((x, y))
     return tuple(splits)
+
+
+def validate_xsub_labels(one_hot, split, in_file_order, by_subject):
+    expected_shape = (len(in_file_order), 60)
+    if one_hot.shape != expected_shape:
+        raise ValueError(f'{split}: y_{split} shape {one_hot.shape}, expected {expected_shape}')
+    if one_hot.dtype.kind not in 'buif' or not np.all((one_hot == 0) | (one_hot == 1)):
+        raise ValueError(f'{split}: y_{split} must contain binary one-hot values, got dtype {one_hot.dtype}')
+    if not np.all(np.count_nonzero(one_hot, axis=1) == 1):
+        raise ValueError(f'{split}: y_{split} must contain exactly one class per row')
+
+    labels = one_hot.argmax(axis=1)
+    actual = np.bincount(labels, minlength=60)
+    expected = np.bincount(in_file_order, minlength=60)
+    mismatches = np.flatnonzero(actual != expected)
+    if mismatches.size:
+        details = ', '.join(f'A{i + 1:03d}={actual[i]}/{expected[i]}' for i in mismatches[:8])
+        raise ValueError(f'{split}: X-Sub counts differ in {mismatches.size} classes (actual/expected: {details})')
+
+    # Other valid producers may reorder samples. Always pair coordinates with the NPZ's labels.
+    order = 'other'
+    if np.array_equal(labels, by_subject):
+        order = 'subject_grouped'
+    elif np.array_equal(labels, in_file_order):
+        order = 'source_file'
+    return labels, order
 
 
 def audit_coordinates(x, split):
@@ -52,7 +85,7 @@ def audit_coordinates(x, split):
         two_person += int(present.any(axis=1).all(axis=1).sum())
         last = 300 - np.argmax(frames[:, ::-1], axis=1)
         interior_gaps += int((~frames & (np.arange(300) < last[:, None])).any(axis=1).sum())
-    print(f'NPZ {split}: shape={x.shape} dtype={x.dtype} labels_match_xsub_order=true '
+    print(f'NPZ {split}: shape={x.shape} dtype={x.dtype} '
           f'two_person_samples={two_person} samples_with_zero_frames_before_end={interior_gaps}', flush=True)
 
 
