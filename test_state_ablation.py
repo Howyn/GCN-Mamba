@@ -1,6 +1,9 @@
 """CPU regression tests for elapsed time, motion repair, and selective state masking."""
 
+import json
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -8,11 +11,42 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from evaluate_state_ablation import joint_major
+from evaluate_state_ablation import PROFILES, export_results, joint_major, score_batch
+from frame_occlusion_report import FRAME_COUNTS
 from state_ablation import ScanInputs, cadence_and_elapsed, masked_scan, repaired_velocity
 
 
 class StateAblationTest(unittest.TestCase):
+    def test_freeze_motion_combines_repaired_tokens_with_zero_decay(self):
+        model = SimpleNamespace(mamba=None)
+        batch = np.zeros((1, 5, 20, 75), dtype=np.float32)
+        times = np.broadcast_to(np.arange(20), (1, 5, 20))
+        methods = PROFILES['freeze-motion']
+        model.encode_tokens = lambda inputs, velocity=None: ('native' if velocity is None else 'repaired', None)
+        with (patch.object(torch.Tensor, 'cuda', lambda value: value),
+              patch('evaluate_state_ablation.prepare_scan', side_effect=lambda mamba, tokens: tokens),
+              patch('evaluate_state_ablation.views_to_logits', return_value=0),
+              patch('evaluate_state_ablation.intervention_logits', side_effect=lambda *args: (args[2], args[-1]))):
+            scores, _ = score_batch(model, batch, times, np.zeros_like(times), times == 2, np.array([2]),
+                                    methods, 0.05)
+        self.assertEqual(set(scores), set(methods))
+        self.assertEqual(scores['A_freeze'], ('native', 0.))
+        self.assertEqual(scores['A_freeze_velocity'], ('repaired', 0.))
+
+    def test_report_keeps_confirmation_seeds_separate_and_shares_clean(self):
+        args = SimpleNamespace(mask_seeds=[2027, 2028], profile='freeze-motion', reference='reference')
+        conditions = [(0, 0)] + [(seed, frames) for seed in args.mask_seeds for frames in FRAME_COUNTS[1:]]
+        rows = [dict(seed=seed, frames=frames, method=method,
+                     top1=90. if frames == 0 else 50. + (seed - 2027) * offset)
+                for seed, frames in conditions for offset, method in enumerate(PROFILES[args.profile])]
+        with TemporaryDirectory() as temp:
+            out = Path(temp)
+            export_results(out, rows, {}, args, 4, 0.)
+            summary = json.loads((out / 'summary.json').read_text(encoding='utf-8'))
+        combined = [row for row in summary['table'] if row['method'] == 'A_freeze_velocity']
+        self.assertEqual([(row['mask_seed'], row['top1_0'], row['long_gap_gain_pp']) for row in combined],
+                         [(2027, 90., 0.), (2028, 90., 3.)])
+
     def test_elapsed_counts_duplicate_person_frames_once(self):
         frames = np.array([[[1, 5, 7, 5, 9, 13]]])
         missing = (frames >= 4) & (frames < 10)

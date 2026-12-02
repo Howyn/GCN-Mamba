@@ -125,3 +125,26 @@ tail -F "$RUN/run.log"
 ```
 
 关机后重连，读取 `$RUN/results/comparison.md`、`metrics.csv` 和 `summary.json`。逐样本结果保存在同目录的 `predictions.csv`。另有 `sampled_tracks.npz` 用于复查轨迹对应关系。
+
+## 冻结与速度修正的四组配对实验
+
+`freeze-motion` 配置对比原版 `A`、仅冻结 `A_freeze`、仅速度修正 `A_velocity` 和冻结加速度修正 `A_freeze_velocity`。组合将修正速度送入原版编码器，并在缺失 token 上冻结 Mamba 状态。四组共用原权重与五视角采样索引。速度修正与冻结各自沿用上一轮规则。
+
+在 AutoDL 执行下列命令。先用 `MODE=explore` 跑 seed 2026。检查结果后，将首行改为 `MODE=confirm`，用相同命令跑 2027、2028。复测模式用原版评测入口和保存的采样索引生成两个种子的遮挡清单与原版预测，存放在本次目录的 `reference/`。四组推理对每个种子共享清单，复测表分别列出两个种子。两种模式都只在结果通过核对并完整落盘后请求关机。
+
+```bash
+MODE=explore
+(
+  set -e
+  BASE=/root/autodl-tmp
+  REF="$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"
+  cd "$BASE/GCN-Mamba"
+  git pull --ff-only https://github.com/Howyn/GCN-Mamba.git main
+  RUN=$(mktemp -d "$BASE/gcn-mamba-freeze-motion-${MODE}.XXXXXX")
+  printf '%s\n' "$RUN" > "$BASE/gcn-mamba-freeze-motion-${MODE}-last-run.txt"
+  nohup bash run_state_ablation_autodl.sh "$RUN" "$REF" "$MODE" > "$RUN/launcher.log" 2>&1 < /dev/null &
+  echo "后台 PID $!，结果目录 $RUN"
+)
+```
+
+结果在 `results/comparison.md`、`comparison.csv`、`metrics.csv` 和 `summary.json`。汇总表包括 10–20 帧、30–50 帧两段均值。`metrics.csv` 记录每档相对原版、仅冻结和仅速度修正的百分点差值。
