@@ -35,25 +35,34 @@ def load_sgn_preprocessing(scratch):
         os.chdir(original)
 
 
-def write_split(archive, split, names, raw_dir, preprocessing):
+def read_sgn_sequence(raw_dir, name, preprocessing):
     read, denoise, translate = preprocessing
     logger = logging.getLogger('prepare_ntu60_raw_frames')
+    raw = read(raw_dir, name, {}, logger, verbose=False, capture_frames=True)
+    if len(raw['data']) == 1:
+        actor = next(iter(raw['data'].values()))
+        joints, _ = denoise['get_one_actor_points'](actor, raw['num_frames'])
+        frames = np.full((len(joints), 2), -1, dtype=np.int16)
+        start, end = actor['interval'][0], actor['interval'][-1]
+        frames[start:end + 1, 0] = actor['raw_frames']
+    else:
+        joints, colors, frames = denoise['get_two_actors_points'](raw, write_actor_info=False,
+                                                                 capture_frames=True)
+        frames = frames[joints.sum(axis=1) != 0]
+        joints, _ = denoise['remove_missing_frames'](name, joints, colors)
+    if not np.any(joints[:, :75]):
+        raise ValueError(f'{name}: no first actor after SGN preprocessing')
+    return translate([joints])[0], frames
+
+
+def write_split(archive, split, names, raw_dir, preprocessing):
     dtype = np.dtype('<f4')
     row = np.zeros((300, 150), dtype=dtype)
     with archive.open(f'x_{split}.npy', 'w', force_zip64=True) as target:
         np.lib.format.write_array_header_1_0(target, dict(
             descr=dtype.str, fortran_order=False, shape=(len(names), *row.shape)))
         for index, name in enumerate(names, start=1):
-            raw = read(raw_dir, name, {}, logger, verbose=False)
-            if len(raw['data']) == 1:
-                actor = next(iter(raw['data'].values()))
-                joints, _ = denoise['get_one_actor_points'](actor, raw['num_frames'])
-            else:
-                joints, colors = denoise['get_two_actors_points'](raw, write_actor_info=False)
-                joints, _ = denoise['remove_missing_frames'](name, joints, colors)
-            if not np.any(joints[:, :75]):
-                raise ValueError(f'{name}: no first actor after SGN preprocessing')
-            joints = translate([joints])[0]
+            joints, _ = read_sgn_sequence(raw_dir, name, preprocessing)
             frames, channels = joints.shape
             if not 0 < frames <= len(row) or not np.isfinite(joints).all() or not np.any(joints):
                 raise ValueError(f'{name}: unusable skeleton after SGN preprocessing, shape={joints.shape}')

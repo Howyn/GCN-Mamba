@@ -7,7 +7,8 @@ import pickle
 import logging
 
 
-def get_raw_bodies_data(skes_path, ske_name, frames_drop_skes, frames_drop_logger, verbose=True):
+def get_raw_bodies_data(skes_path, ske_name, frames_drop_skes, frames_drop_logger, verbose=True,
+                        capture_frames=False):
     """
     Get raw bodies data from a skeleton sequence.
 
@@ -66,6 +67,8 @@ def get_raw_bodies_data(skes_path, ske_name, frames_drop_skes, frames_drop_logge
                 body_data['joints'] = joints[b]  # ndarray: (25, 3)
                 body_data['colors'] = colors[b, np.newaxis]  # ndarray: (1, 25, 2)
                 body_data['interval'] = [valid_frames]  # the index of the first frame
+                if capture_frames:
+                    body_data['raw_frames'] = [f]
             else:  # Update an already existed body's data
                 body_data = bodies_data[bodyID]
                 # Stack each body's data of each frame along the frame order
@@ -73,6 +76,8 @@ def get_raw_bodies_data(skes_path, ske_name, frames_drop_skes, frames_drop_logge
                 body_data['colors'] = np.vstack((body_data['colors'], colors[b, np.newaxis]))
                 pre_frame_idx = body_data['interval'][-1]
                 body_data['interval'].append(pre_frame_idx + 1)  # add a new frame index
+                if capture_frames:
+                    body_data['raw_frames'].append(f)
 
             bodies_data[bodyID] = body_data  # Update bodies_data
 

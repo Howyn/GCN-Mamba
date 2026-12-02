@@ -287,7 +287,7 @@ def get_bodies_info(bodies_data):
     return bodies_info + '\n'
 
 
-def get_two_actors_points(bodies_data, write_actor_info=True):
+def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=False):
     """
     Get the first and second actor's joints positions and colors locations.
 
@@ -318,6 +318,10 @@ def get_two_actors_points(bodies_data, write_actor_info=True):
 
         bodyID, body_data = bodies_data[0]
         joints, colors = get_one_actor_points(body_data, num_frames)
+        if capture_frames:
+            raw_frames = np.full((num_frames, 2), -1, dtype=np.int16)
+            start, end = body_data['interval'][0], body_data['interval'][-1]
+            raw_frames[start:end + 1, 0] = body_data['raw_frames']
         bodies_info += 'Main actor: %s' % bodyID
     else:
         if label < 50:  # DEBUG: Denoising failed for one-subject action
@@ -330,6 +334,9 @@ def get_two_actors_points(bodies_data, write_actor_info=True):
         start1, end1 = actor1['interval'][0], actor1['interval'][-1]
         joints[start1:end1 + 1, :75] = actor1['joints'].reshape(-1, 75)
         colors[start1:end1 + 1, 0] = actor1['colors']
+        if capture_frames:
+            raw_frames = np.full((num_frames, 2), -1, dtype=np.int16)
+            raw_frames[start1:end1 + 1, 0] = actor1['raw_frames']
         actor1_info = '{:^17}\t{}\t{:^8}\n'.format('Actor1', 'Interval', 'Motion') + \
                       '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start1, end1]), actor1['motion'])
         del bodies_data[0]
@@ -343,6 +350,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True):
             if min(end1, end) - max(start1, start) <= 0:  # no overlap with actor1
                 joints[start:end + 1, :75] = actor['joints'].reshape(-1, 75)
                 colors[start:end + 1, 0] = actor['colors']
+                if capture_frames:
+                    raw_frames[start:end + 1, 0] = actor['raw_frames']
                 actor1_info += '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start, end]), actor['motion'])
                 # Update the interval of actor1
                 start1 = min(start, start1)
@@ -350,6 +359,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True):
             elif min(end2, end) - max(start2, start) <= 0:  # no overlap with actor2
                 joints[start:end + 1, 75:] = actor['joints'].reshape(-1, 75)
                 colors[start:end + 1, 1] = actor['colors']
+                if capture_frames:
+                    raw_frames[start:end + 1, 1] = actor['raw_frames']
                 actor2_info += '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start, end]), actor['motion'])
                 # Update the interval of actor2
                 start2 = min(start, start2)
@@ -362,7 +373,7 @@ def get_two_actors_points(bodies_data, write_actor_info=True):
         with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
             fw.write(bodies_info + '\n')
 
-    return joints, colors
+    return (joints, colors, raw_frames) if capture_frames else (joints, colors)
 
 
 def get_raw_denoised_data():

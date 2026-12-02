@@ -1,0 +1,89 @@
+# NTU60 X-Sub 原始帧连续遮挡评测
+
+本轮用 160 轮干净训练留下的第 153 轮最佳权重。历史五采样干净 Top-1 为 88.967%。新评测固定采样随机状态，先逐条复核原生 collate 的输入，再对两种入口首批的平均 logits 做数值比对。历史运行的 DataLoader 随机状态没有写入 checkpoint，固定采样后的干净准确率应作为新一轮的配对起点。
+
+## 窗口、时间轴和采样
+
+- 读取已审计的 CTR-GCN X-Sub 测试分区。优先使用 NPZ 的 `names_test`。旧 NPZ 使用元数据给出行序候选，再逐条从原始 `.skeleton` 重建 SGN 坐标，验证样本 ID、坐标和时间顺序。
+- 原版 `Tolist_fix` 会删掉全零帧和缺失人员。新入口只在干净输入上确定原版的人员 token 和采样位置，并保存每个 token 对应的原始采集帧。SGN 可能按人员压紧轨迹，即使两个 token 来自同一存档行，也分别追踪其采集帧。
+- 对每个样本在原序列前 `min(100, 最后一个有效原始帧 + 1)` 帧内均匀选择连续窗口。坐标为 0 起始，右端开区间。窗口长度最多取有效范围，短样本留在测试分母中。没有观测的自然缺帧仍占据原始时间轴。
+- 以遮挡 seed、档位和样本 ID 决定窗口。0 帧与全部遮挡档共用相同的五组 20 步采样索引。窗口内每个被采样人员 token 的 75 个坐标统一清零。原版从遮挡后的相邻人员 token 计算差分，首步补零。五组 logits 取平均后计算 Top-1。
+- RA-GCN 论文 IV-F 写的是前 100 帧内随机窗口。用户给出的公开 `Occlusion_time` 实现把窗口固定在索引 50 左右。这里采用论文所述随机窗口，并独立保存窗口清单。 [RA-GCN 论文](https://arxiv.org/html/2008.03791#S4.SS6) · [公开代码](https://github.com/wqk666999/RA-GCNv2/blob/master/src/dataprocessor.py)
+
+## GCN-Mamba 第一次实测
+
+```bash
+set -o pipefail
+BASE=/root/autodl-tmp
+cd "$BASE/GCN-Mamba"
+git pull --ff-only origin main
+PY="$BASE/venv-ctr-infer/bin/python"
+DATA="$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"
+RAW="$BASE/ntu60/nturgbd_raw/nturgb+d_skeletons"
+WEIGHT="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
+RUN=$(mktemp -d "$BASE/gcn-mamba-frame-occlusion.XXXXXX")
+printf 'Run directory %s\n' "$RUN"
+export CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0
+
+"$PY" -u evaluate_frame_occlusion.py --data-path "$DATA" --raw-dir "$RAW" \
+  --checkpoint "$WEIGHT" --output "$RUN/smoke" --mask-seeds 2026 --limit 16 \
+  |& tee "$RUN/smoke.log" &&
+"$PY" -u evaluate_frame_occlusion.py --data-path "$DATA" --raw-dir "$RAW" \
+  --checkpoint "$WEIGHT" --output "$RUN/seed2026" --mask-seeds 2026 \
+  |& tee "$RUN/seed2026.log"
+```
+
+全量运行输出 `NATIVE_PARITY_OK samples=16487`、六条 `OCCLUSION` 和 `OCCLUSION_OK`。`smoke` 的子集结果用于管线检查。首次全量运行逐条验证原始骨架及帧对应，每处理 1,000 条输出一次进度。若某行无法与原始 `.skeleton` 对齐，记录报错中的样本 ID 和行号。
+
+第一次实测成功后，在相同命令行环境复测三个遮挡种子。复用干净采样文件和权重，种子 2026 仍对应原窗口。
+
+```bash
+"$PY" -u evaluate_frame_occlusion.py --data-path "$DATA" \
+  --sampling "$RUN/seed2026/sampling.npz" --checkpoint "$WEIGHT" \
+  --output "$RUN/three-seeds" --mask-seeds 2026 2027 2028 \
+  |& tee "$RUN/three-seeds.log"
+```
+
+每次运行写入 `sampling.npz`、`mask_manifest.csv`、`predictions.csv`、`metrics.csv`、`summary.json`、`comparison.csv` 和 `comparison.md`。`nominal_frames` 为请求档位，`actual_frames` 为裁短后的窗口长度，`clean_frames_covered` 为窗口内原本有观察的帧数，`sampled_unique_raw_frames` 为五个视角中命中的不同采集帧数，`sampled_tokens_per_view` 为每视角命中的人员 token 数。`seed=0` 仅标记三份遮挡种子共用的 0 帧评估。三种子反映同一训练权重对窗口位置的变化，训练间稳定性需要独立训练种子。
+
+## ACLNet Joint 复测
+
+官方 NTU60 X-Sub Joint 权重报告 91.44%。配套仓库配置使用原生 `ntu60_3danno.pkl`、首帧中心化和人物裁帧、Joint 输入、10 个 100 步视角及概率平均。原论文的遮挡表为部件遮挡。这里用作者注释和原生视角跑干净推理，再读取 GCN-Mamba 的窗口 CSV。ACLNet 注释有独立去噪和 FP16 存储。评估逐人将干净注释中的姿态与原始文件帧做精确、单调的对齐，核对原生清洁输入一致，再对采样后的坐标应用窗口。对齐失败或存在多义时，输出具体样本 ID 并停止该比较。 [ACLNet 配置](https://github.com/firework8/ACLNet/blob/main/configs/ntu60_xsub/j.py) · [作者权重与报告](https://github.com/firework8/ACLNet/blob/main/data/README.md#experimental-results) · [发布的权重文件](https://huggingface.co/firework8/ACLNet/blob/main/ntu60_xsub/j_1/best_top1_acc_epoch_148.pth) · [PYSKL 注释生成](https://github.com/kennymckormick/pyskl/blob/main/tools/data/ntu_preproc.py)
+
+在 AutoDL 上按 [ACLNet 安装说明](https://github.com/firework8/ACLNet#installation)建独立环境后，设置其 Python 和仓库路径。下列命令使用可信的官方标注和权重，先做完整干净推理，再做全量共享掩码推理。
+
+```bash
+ACL="$BASE/ACLNet"                    # 官方 ACLNet 克隆
+ACL_PY=/path/to/conda/envs/aclnet/bin/python
+mkdir -p "$BASE/acl-assets"
+ACL_WEIGHT="$BASE/acl-assets/best_top1_acc_epoch_148.pth"
+ACL_ANNO="$BASE/acl-assets/ntu60_3danno.pkl"
+
+curl -fL --retry 3 -o "$ACL_WEIGHT" \
+  'https://huggingface.co/firework8/ACLNet/resolve/main/ntu60_xsub/j_1/best_top1_acc_epoch_148.pth'
+printf '%s  %s\n' 8106680babcd4a9831fe58babc9c24db7fa454e548ddabdbd9ef953539ffe16e "$ACL_WEIGHT" | sha256sum -c -
+curl -fL --retry 3 -o "$ACL_ANNO" \
+  'https://download.openmmlab.com/mmaction/pyskl/data/nturgbd/ntu60_3danno.pkl'
+
+export PYTHONPATH="$ACL${PYTHONPATH:+:$PYTHONPATH}"
+CFG="$ACL/configs/ntu60_xsub/j.py"
+MASK="$RUN/three-seeds/mask_manifest.csv"  # 或先用 seed2026/mask_manifest.csv
+"$ACL_PY" -u evaluate_aclnet_occlusion.py --config "$CFG" --checkpoint "$ACL_WEIGHT" \
+  --annotation "$ACL_ANNO" --manifest "$MASK" --output "$RUN/acl-clean" --clean-only
+
+"$ACL_PY" -u evaluate_aclnet_occlusion.py --config "$CFG" --checkpoint "$ACL_WEIGHT" \
+  --annotation "$ACL_ANNO" --manifest "$MASK" --raw-dir "$RAW" --output "$RUN/acl-shared-masks"
+
+"$PY" frame_occlusion_report.py --output "$RUN/comparison" \
+  --summary "$(dirname "$MASK")/summary.json" --summary "$RUN/acl-shared-masks/summary.json"
+```
+
+查看 `clean.json` 中的 `native_clean_top1` 与官方值。组合对比表要求实测行的窗口清单 SHA256 相同。论文表里的 SkeleFormer Input Fusion 和 JMSF 等均采用各自论文预处理。主要机制结论来自同一个窗口清单上的 GCN-Mamba 配对实验。要训练或挑选改进规则，使用官方训练集内的验证分区。
+
+## 本地检查
+
+```bash
+python -m unittest -v test_frame_occlusion
+```
+
+CPU 测试覆盖原生五视角输入对齐、双人采集帧及自然缺帧追踪、连续窗口截短与种子复现、ACLNet 时间轴匹配和六档导出。真实数据、CUDA 权重和 Top-1 通过 AutoDL 运行填写。

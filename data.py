@@ -12,7 +12,7 @@ NTU60_TRAIN_SUBJECTS = (1, 2, 4, 5, 8, 9, 13, 14, 15, 16,
 NTU60_STATS = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
 
 
-def load_ntu60_cs_npz(path, audit=False):
+def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test')):
     """Read SGN-compatible CTR-GCN coordinates in their original order."""
     subjects = np.loadtxt(NTU60_STATS / 'performer.txt', dtype=int)
     labels = np.loadtxt(NTU60_STATS / 'label.txt', dtype=int) - 1
@@ -25,6 +25,8 @@ def load_ntu60_cs_npz(path, audit=False):
     split_labels = {}
     with np.load(path, allow_pickle=False) as archive:
         for split, split_subjects in (('train', train_subjects), ('test', test_subjects)):
+            if split not in splits:
+                continue
             required = (f'x_{split}', f'y_{split}')
             missing = [key for key in required if key not in archive.files]
             if missing:
@@ -41,7 +43,7 @@ def load_ntu60_cs_npz(path, audit=False):
                 y, order = validate_xsub_labels(one_hot, split, in_file_order, by_subject)
             split_labels[split] = (y, order, in_file_order, by_subject)
 
-        splits = []
+        arrays = []
         for split, (y, order, in_file_order, by_subject) in split_labels.items():
             x = archive[f'x_{split}']
             if x.shape != (len(y), 300, 150) or x.dtype != np.float32:
@@ -83,8 +85,8 @@ def load_ntu60_cs_npz(path, audit=False):
                 print(f'NPZ {split}: labels={len(y)} class_counts_match_xsub=true '
                       f'label_order={order} removed_empty={removed} sample_ids={ids}', flush=True)
                 audit_coordinates(x, split)
-            splits.extend((x, y))
-    return tuple(splits)
+            arrays.extend((x, y))
+    return tuple(arrays)
 
 
 def validate_xsub_labels(one_hot, split, in_file_order, by_subject):
