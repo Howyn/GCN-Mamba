@@ -69,6 +69,7 @@ def get_raw_bodies_data(skes_path, ske_name, frames_drop_skes, frames_drop_logge
                 body_data['interval'] = [valid_frames]  # the index of the first frame
                 if capture_frames:
                     body_data['raw_frames'] = [f]
+                    body_data['track_index'] = len(bodies_data)
             else:  # Update an already existed body's data
                 body_data = bodies_data[bodyID]
                 # Stack each body's data of each frame along the frame order

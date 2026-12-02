@@ -87,3 +87,41 @@ python -m unittest -v test_frame_occlusion
 ```
 
 CPU 测试覆盖原生五视角输入对齐、双人采集帧及自然缺帧追踪、连续窗口截短与种子复现、ACLNet 时间轴匹配和六档导出。真实数据、CUDA 权重和 Top-1 通过 AutoDL 运行填写。
+
+## 五组状态与速度消融
+
+以下五组共用已经完成的 seed 2026 基线目录 `/root/autodl-tmp/gcn-mamba-frame-occlusion.9PnZS5/seed2026`、第 153 轮最佳权重、五视角采样索引和原始帧窗口。评测只做推理，原版和所有改动复用同一组权重。
+
+| 输出名 | 推理变化 |
+| --- | --- |
+| `A` | 原版 Mamba 与速度差分 |
+| `A_freeze` | 缺失 token 的输入写入和状态衰减都暂停 |
+| `A_state` | 缺失 token 停止写入，按原始帧间隔衰减状态 |
+| `A_velocity` | 修正受缺口影响的速度差分 |
+| `A_state_velocity` | 状态与速度两处修改同时启用 |
+
+状态规则仅改变 SSM 的缺失位置。`A_state` 用通道基准步长 `softplus(dt_proj.bias)` 乘以间隔原始帧数和系数 `0.05`。每个视角内，同一个缺失采集帧出现于两个采样人员位置时只计一次该帧的经过时间。然后按原版关节优先布局映射到各关节序列。`A_velocity` 在缺失位置清除差分，恢复后用同一 Kinect 轨迹的最近有效观测估计跨缺口速度。评测从原始骨架重建轨迹 ID 并重新核对已保存的采样帧，避免把 SGN 合并同一人员槽位的不同轨迹当成同一个人。正常可见区间使用原差分。实验使用合成遮挡的已知可观测标记，`0.05` 是本轮预先指定的探索系数，正式参数选择应使用训练集内独立验证。
+
+在 AutoDL 执行：
+
+```bash
+(
+  set -e
+  BASE=/root/autodl-tmp
+  cd "$BASE/GCN-Mamba"
+  git pull --ff-only https://github.com/Howyn/GCN-Mamba.git main
+  RUN=$(mktemp -d "$BASE/gcn-mamba-state-ablation.XXXXXX")
+  printf '%s\n' "$RUN" > "$BASE/gcn-mamba-ablation-last-run.txt"
+  nohup bash run_state_ablation_autodl.sh "$RUN" > "$RUN/launcher.log" 2>&1 < /dev/null &
+  echo "后台 PID $!，结果目录 $RUN"
+)
+```
+
+脚本先用 32 条样本走完五组，再跑 16,487 条的六档全量评测。它核对第一个干净 batch 的 logits 和全部 `A` 组的逐样本预测。完整结果和 `ABLATION_OK` 齐备后，落盘并调用 AutoDL 关机。查看结果：
+
+```bash
+RUN=$(cat /root/autodl-tmp/gcn-mamba-ablation-last-run.txt)
+tail -F "$RUN/run.log"
+```
+
+关机后重连，读取 `$RUN/results/comparison.md`、`metrics.csv` 和 `summary.json`。逐样本结果保存在同目录的 `predictions.csv`。另有 `sampled_tracks.npz` 用于复查轨迹对应关系。

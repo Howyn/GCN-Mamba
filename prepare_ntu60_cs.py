@@ -35,7 +35,7 @@ def load_sgn_preprocessing(scratch):
         os.chdir(original)
 
 
-def read_sgn_sequence(raw_dir, name, preprocessing):
+def read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=False):
     read, denoise, translate = preprocessing
     logger = logging.getLogger('prepare_ntu60_raw_frames')
     raw = read(raw_dir, name, {}, logger, verbose=False, capture_frames=True)
@@ -45,14 +45,21 @@ def read_sgn_sequence(raw_dir, name, preprocessing):
         frames = np.full((len(joints), 2), -1, dtype=np.int16)
         start, end = actor['interval'][0], actor['interval'][-1]
         frames[start:end + 1, 0] = actor['raw_frames']
+        if capture_tracks:
+            track_ids = np.full_like(frames, -1)
+            track_ids[start:end + 1, 0] = actor['track_index']
     else:
-        joints, colors, frames = denoise['get_two_actors_points'](raw, write_actor_info=False,
-                                                                 capture_frames=True)
-        frames = frames[joints.sum(axis=1) != 0]
+        joints, colors, frames, *tracks = denoise['get_two_actors_points'](
+            raw, write_actor_info=False, capture_frames=True, capture_tracks=capture_tracks)
+        keep = joints.sum(axis=1) != 0
+        frames = frames[keep]
+        if capture_tracks:
+            track_ids = tracks[0][keep]
         joints, _ = denoise['remove_missing_frames'](name, joints, colors)
     if not np.any(joints[:, :75]):
         raise ValueError(f'{name}: no first actor after SGN preprocessing')
-    return translate([joints])[0], frames
+    translated = translate([joints])[0]
+    return (translated, frames, track_ids) if capture_tracks else (translated, frames)
 
 
 def write_split(archive, split, names, raw_dir, preprocessing):

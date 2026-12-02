@@ -56,9 +56,10 @@ class FrameOcclusionTest(unittest.TestCase):
                     lines.extend(' '.join(map(str, p)) + ' 0 0 0 0 0 0 0 0 0' for p in xyz)
             path.write_text('\n'.join(lines) + '\n')
             with TemporaryDirectory() as scratch, load_sgn_preprocessing(Path(scratch)) as preprocessing:
-                sequence, frames = read_sgn_sequence(root, name, preprocessing)
+                sequence, frames, track_ids = read_sgn_sequence(root, name, preprocessing, capture_tracks=True)
             self.assertTrue(np.any((frames[:, 0] != frames[:, 1]) & (frames.min(axis=1) >= 0)))
             self.assertFalse(np.any(frames == 2))
+            np.testing.assert_array_equal(np.unique(track_ids[frames >= 0]), [0, 1])
 
             x = np.zeros((1, 300, 150), dtype=np.float32)
             x[0, :len(sequence)] = sequence

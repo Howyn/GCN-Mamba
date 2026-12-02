@@ -43,15 +43,18 @@ class GCN_Mamba(nn.Module):
         nn.init.constant_(self.gcn3.w.cnn.weight, 0)
 
 
-    def forward(self, input):
+    def encode_tokens(self, input, velocity=None):
         
         # Dynamic Representation
         bs, step, dim = input.size()
         num_joints = dim //3
         input = input.view((bs, step, num_joints, 3))
         input = input.permute(0, 3, 2, 1).contiguous()
-        dif = input[:, :, :, 1:] - input[:, :, :, 0:-1]
-        dif = torch.cat([dif.new(bs, dif.size(1), num_joints, 1).zero_(), dif], dim=-1)
+        if velocity is None:
+            dif = input[:, :, :, 1:] - input[:, :, :, 0:-1]
+            dif = torch.cat([dif.new(bs, dif.size(1), num_joints, 1).zero_(), dif], dim=-1)
+        else:
+            dif = velocity.reshape(bs, step, num_joints, 3).permute(0, 3, 2, 1).contiguous()
         pos = self.joint_embed(input)
         tem1 = self.tem_embed(self.tem.repeat(bs, 1, 1, 1).permute(0, 3, 1, 2))
         spa1 = self.spa_embed(self.spa.repeat(bs, 1, 1, 1).permute(0, 3, 2, 1))
@@ -65,7 +68,10 @@ class GCN_Mamba(nn.Module):
         input = self.gcn3(input, g)					#[bs:64, c:256, v:25, t:20]
 		# Add mamba for Temporal Modeling:
         input = input.permute(0, 2, 3, 1).view(bs, num_joints*step, self.dim1)		
-        input = self.mamba(input)					#[bs:64,v*t:500, c:256])
+        return input, tem1
+
+    def classify_tokens(self, input, tem1):
+        bs, _, num_joints, step = tem1.shape
         input = input.view(bs, num_joints, step, self.dim1).permute(0, 3, 1, 2)
         # print('*** ', input.size()); assert False, 'aaaaaaaaaaaaaaaa'
         
@@ -79,6 +85,10 @@ class GCN_Mamba(nn.Module):
         output = self.fc(output)
 
         return output
+
+    def forward(self, input):
+        tokens, temporal = self.encode_tokens(input)
+        return self.classify_tokens(self.mamba(tokens), temporal)
 
     def one_hot(self, bs, spa, tem):
 

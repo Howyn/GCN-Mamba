@@ -58,6 +58,18 @@ def native_view_slots(sequence, rng):
     return np.stack([slots[starts + rng.randint(duration, size=SEG)] for _ in range(VIEWS)])
 
 
+def verified_sgn_sequence(sequence, name, index, raw_dir, preprocessing, capture_tracks=False):
+    decoded = read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=capture_tracks)
+    joints, frames = decoded[:2]
+    n, channels = joints.shape
+    if (n > len(sequence) or n != len(frames) or np.any(sequence[n:])
+            or np.any(sequence[:n, channels:])
+            or not np.allclose(sequence[:n, :channels], joints, rtol=0, atol=1e-6)):
+        raise ValueError(f'{name}: SGN regeneration disagrees with NPZ test row {index}; '
+                         'sample identity and raw timeline cannot be verified')
+    return decoded
+
+
 def build_sampling(x, y, names, raw_dir, sampling_seed, digest):
     rng = np.random.RandomState(sampling_seed)
     slots = np.empty((len(y), VIEWS, SEG), dtype=np.int16)
@@ -66,13 +78,8 @@ def build_sampling(x, y, names, raw_dir, sampling_seed, digest):
     with TemporaryDirectory(prefix='gcn-mamba-raw-') as tmp:
         with load_sgn_preprocessing(Path(tmp)) as preprocessing:
             for i, name in enumerate(names):
-                joints, frames = read_sgn_sequence(raw_dir, name, preprocessing)
-                n, channels = joints.shape
-                if (n > x.shape[1] or n != len(frames) or np.any(x[i, n:])
-                        or np.any(x[i, :n, channels:])
-                        or not np.allclose(x[i, :n, :channels], joints, rtol=0, atol=1e-6)):
-                    raise ValueError(f'{name}: SGN regeneration disagrees with NPZ test row {i}; '
-                                     'sample identity and raw timeline cannot be verified')
+                joints, frames = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing)
+                n = len(joints)
                 slots[i] = native_view_slots(x[i], rng)
                 valid = slots[i] >= 0
                 times = frames.reshape(-1)[slots[i, valid]]

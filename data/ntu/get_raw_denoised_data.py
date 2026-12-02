@@ -287,7 +287,7 @@ def get_bodies_info(bodies_data):
     return bodies_info + '\n'
 
 
-def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=False):
+def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=False, capture_tracks=False):
     """
     Get the first and second actor's joints positions and colors locations.
 
@@ -303,6 +303,7 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
     # Return:
         joints, colors.
     """
+    capture_frames = capture_frames or capture_tracks
     ske_name = bodies_data['name']
     label = int(ske_name[-2:])
     num_frames = bodies_data['num_frames']
@@ -312,6 +313,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
     bodies_info += noise_info
 
     bodies_data = list(bodies_data)
+    if capture_tracks:
+        track_ids = np.full((num_frames, 2), -1, dtype=np.int16)
     if len(bodies_data) == 1:  # Only left one actor after denoising
         if label >= 50:  # DEBUG: Denoising failed for two-subjects action
             fail_logger_2.info(ske_name)
@@ -322,6 +325,9 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
             raw_frames = np.full((num_frames, 2), -1, dtype=np.int16)
             start, end = body_data['interval'][0], body_data['interval'][-1]
             raw_frames[start:end + 1, 0] = body_data['raw_frames']
+        if capture_tracks:
+            start, end = body_data['interval'][0], body_data['interval'][-1]
+            track_ids[start:end + 1, 0] = body_data['track_index']
         bodies_info += 'Main actor: %s' % bodyID
     else:
         if label < 50:  # DEBUG: Denoising failed for one-subject action
@@ -337,6 +343,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
         if capture_frames:
             raw_frames = np.full((num_frames, 2), -1, dtype=np.int16)
             raw_frames[start1:end1 + 1, 0] = actor1['raw_frames']
+        if capture_tracks:
+            track_ids[start1:end1 + 1, 0] = actor1['track_index']
         actor1_info = '{:^17}\t{}\t{:^8}\n'.format('Actor1', 'Interval', 'Motion') + \
                       '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start1, end1]), actor1['motion'])
         del bodies_data[0]
@@ -352,6 +360,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
                 colors[start:end + 1, 0] = actor['colors']
                 if capture_frames:
                     raw_frames[start:end + 1, 0] = actor['raw_frames']
+                if capture_tracks:
+                    track_ids[start:end + 1, 0] = actor['track_index']
                 actor1_info += '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start, end]), actor['motion'])
                 # Update the interval of actor1
                 start1 = min(start, start1)
@@ -361,6 +371,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
                 colors[start:end + 1, 1] = actor['colors']
                 if capture_frames:
                     raw_frames[start:end + 1, 1] = actor['raw_frames']
+                if capture_tracks:
+                    track_ids[start:end + 1, 1] = actor['track_index']
                 actor2_info += '{}\t{:^8}\t{:f}\n'.format(bodyID, str([start, end]), actor['motion'])
                 # Update the interval of actor2
                 start2 = min(start, start2)
@@ -373,6 +385,8 @@ def get_two_actors_points(bodies_data, write_actor_info=True, capture_frames=Fal
         with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
             fw.write(bodies_info + '\n')
 
+    if capture_tracks:
+        return joints, colors, raw_frames, track_ids
     return (joints, colors, raw_frames) if capture_frames else (joints, colors)
 
 
