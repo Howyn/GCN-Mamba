@@ -1,0 +1,103 @@
+"""Build a filtered NTU60 X-Sub NPZ from raw skeletons using the SGN preprocessing."""
+
+import argparse
+from contextlib import contextmanager
+import logging
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import zipfile
+
+import numpy as np
+
+from data import NTU60_STATS, NTU60_TRAIN_SUBJECTS
+
+
+@contextmanager
+def load_sgn_preprocessing(scratch):
+    directory = NTU60_STATS.parent
+    original = Path.cwd()
+    os.chdir(scratch)
+    try:
+        raw = runpy.run_path(str(directory / 'get_raw_skes_data.py'))
+        denoise = runpy.run_path(str(directory / 'get_raw_denoised_data.py'))
+        transform = runpy.run_path(str(directory / 'seq_transformation.py'))
+        yield raw['get_raw_bodies_data'], denoise, transform['seq_translation']
+    finally:
+        for logger in logging.Logger.manager.loggerDict.values():
+            if isinstance(logger, logging.Logger):
+                for handler in logger.handlers[:]:
+                    if (isinstance(handler, logging.FileHandler)
+                            and Path(handler.baseFilename).is_relative_to(scratch)):
+                        logger.removeHandler(handler)
+                        handler.close()
+        os.chdir(original)
+
+
+def write_split(archive, split, names, raw_dir, preprocessing):
+    read, denoise, translate = preprocessing
+    logger = logging.getLogger('prepare_ntu60_raw_frames')
+    dtype = np.dtype('<f4')
+    row = np.zeros((300, 150), dtype=dtype)
+    with archive.open(f'x_{split}.npy', 'w', force_zip64=True) as target:
+        np.lib.format.write_array_header_1_0(target, dict(
+            descr=dtype.str, fortran_order=False, shape=(len(names), *row.shape)))
+        for index, name in enumerate(names, start=1):
+            raw = read(raw_dir, name, {}, logger, verbose=False)
+            if len(raw['data']) == 1:
+                actor = next(iter(raw['data'].values()))
+                joints, _ = denoise['get_one_actor_points'](actor, raw['num_frames'])
+            else:
+                joints, colors = denoise['get_two_actors_points'](raw, write_actor_info=False)
+                joints, _ = denoise['remove_missing_frames'](name, joints, colors)
+            if not np.any(joints[:, :75]):
+                raise ValueError(f'{name}: no first actor after SGN preprocessing')
+            joints = translate([joints])[0]
+            frames, channels = joints.shape
+            if not 0 < frames <= len(row) or not np.isfinite(joints).all() or not np.any(joints):
+                raise ValueError(f'{name}: unusable skeleton after SGN preprocessing, shape={joints.shape}')
+            row.fill(0)
+            row[:frames, :channels] = joints
+            target.write(row.tobytes())
+            if index == len(names) or index % 1000 == 0:
+                print(f'PREPARE {split} {index}/{len(names)}', flush=True)
+    labels = np.array([int(name[-3:]) - 1 for name in names])
+    for key, value in ((f'y_{split}', np.eye(60, dtype=np.uint8)[labels]),
+                       (f'names_{split}', np.asarray(names))):
+        with archive.open(key + '.npy', 'w') as target:
+            np.save(target, value, allow_pickle=False)
+
+
+def prepare(raw_dir, output):
+    if output.exists():
+        raise FileExistsError(f'Output already exists: {output}')
+    names = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+    available = {path.stem for path in raw_dir.glob('*.skeleton')}
+    missing = sorted(set(names) - available)
+    if missing:
+        raise FileNotFoundError(f'{raw_dir}: missing {len(missing)} required raw skeleton files, e.g. {missing[:3]}')
+    train = [name for name in names if int(name[9:12]) in NTU60_TRAIN_SUBJECTS]
+    test = [name for name in names if int(name[9:12]) not in NTU60_TRAIN_SUBJECTS]
+    print(f'PREPARE raw={raw_dir} train={len(train)} test={len(test)} output={output}', flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.ntu60-build-', dir=output.parent) as temp:
+        scratch = Path(temp)
+        archive_path = scratch / 'dataset.npz'
+        with load_sgn_preprocessing(scratch) as preprocessing, zipfile.ZipFile(archive_path, 'w') as archive:
+            write_split(archive, 'train', train, raw_dir, preprocessing)
+            write_split(archive, 'test', test, raw_dir, preprocessing)
+        os.link(archive_path, output)
+    print(f'PREPARE_OK {output}', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--raw-dir', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    prepare(args.raw_dir.resolve(), args.output.resolve())
+
+
+if __name__ == '__main__':
+    main()

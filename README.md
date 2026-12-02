@@ -65,6 +65,16 @@ set -o pipefail
 
 Successful commands print `DATA_OK`, `SMOKE_OK`, and `BENCH_OK`, respectively. `BENCH_OK` measures warm training steps including data-loader wait and optimizer updates. It reports GPU allocator peaks for the measured window. The initial NPZ read is reported separately as `load_seconds`. The train-only estimate multiplies seconds per batch by steps per epoch and epoch count. Add validation time for each epoch, plus startup, checkpoints and final five-view testing, to estimate total wall time.
 
+An export with 40,320 training and 16,560 test rows includes the 302 sequences on the official missing-skeleton list. The adapter accepts an export of this size when the missing rows are all-zero placeholders and their per-split counts and per-class counts match the list. Filtering is in memory. If the export cannot be filtered this way and you have the raw NTU60 skeleton directory, build a separate NPZ with the bundled SGN preprocessing and official sample IDs. The build needs about 10 GiB of free disk space and reads one skeleton at a time.
+
+```bash
+"$PY" -u prepare_ntu60_cs.py \
+  --raw-dir /root/autodl-tmp/ntu60/nturgbd_raw/nturgb+d_skeletons \
+  --output /root/autodl-tmp/ntu60/ntu/NTU60_CS_sgn_filtered.npz
+```
+
+Set `NPZ` to the generated path and rerun the acceptance commands. The audit checks the stored sample IDs against the official split.
+
 ## Reference
 
 This repository holds the code for the following paper:

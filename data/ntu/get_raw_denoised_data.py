@@ -287,7 +287,7 @@ def get_bodies_info(bodies_data):
     return bodies_info + '\n'
 
 
-def get_two_actors_points(bodies_data):
+def get_two_actors_points(bodies_data, write_actor_info=True):
     """
     Get the first and second actor's joints positions and colors locations.
 
@@ -358,8 +358,9 @@ def get_two_actors_points(bodies_data):
 
         bodies_info += ('\n' + actor1_info + '\n' + actor2_info)
 
-    with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
-        fw.write(bodies_info + '\n')
+    if write_actor_info:
+        with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
+            fw.write(bodies_info + '\n')
 
     return joints, colors
 

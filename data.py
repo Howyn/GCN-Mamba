@@ -9,13 +9,16 @@ from pathlib import Path
 
 NTU60_TRAIN_SUBJECTS = (1, 2, 4, 5, 8, 9, 13, 14, 15, 16,
                         17, 18, 19, 25, 27, 28, 31, 34, 35, 38)
+NTU60_STATS = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
 
 
 def load_ntu60_cs_npz(path, audit=False):
     """Read SGN-compatible CTR-GCN coordinates in their original order."""
-    stats = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
-    subjects = np.loadtxt(stats / 'performer.txt', dtype=int)
-    labels = np.loadtxt(stats / 'label.txt', dtype=int) - 1
+    subjects = np.loadtxt(NTU60_STATS / 'performer.txt', dtype=int)
+    labels = np.loadtxt(NTU60_STATS / 'label.txt', dtype=int) - 1
+    missing_ids = (NTU60_STATS / 'samples_with_missing_skeletons.txt').read_text().split()
+    missing_subjects = np.array([int(name[9:12]) for name in missing_ids])
+    missing_labels = np.array([int(name[-3:]) - 1 for name in missing_ids])
     train_subjects = NTU60_TRAIN_SUBJECTS
     test_subjects = sorted(set(subjects) - set(train_subjects))
 
@@ -28,18 +31,57 @@ def load_ntu60_cs_npz(path, audit=False):
                 raise ValueError(f'{split}: missing NPZ keys {missing}; available keys: {archive.files}')
             in_file_order = labels[np.isin(subjects, split_subjects)]
             by_subject = np.concatenate([labels[subjects == subject] for subject in split_subjects])
-            y, order = validate_xsub_labels(archive[f'y_{split}'], split, in_file_order, by_subject)
-            split_labels[split] = y
-            if audit:
-                print(f'NPZ {split}: labels={len(y)} class_counts_match_xsub=true '
-                      f'label_order={order} sample_ids=unavailable', flush=True)
+            absent = missing_labels[np.isin(missing_subjects, split_subjects)]
+            one_hot = archive[f'y_{split}']
+            if one_hot.shape == (len(in_file_order) + len(absent), 60):
+                full = np.concatenate((in_file_order, absent))
+                y, _ = validate_xsub_labels(one_hot, split, full, full)
+                order = None
+            else:
+                y, order = validate_xsub_labels(one_hot, split, in_file_order, by_subject)
+            split_labels[split] = (y, order, in_file_order, by_subject)
 
         splits = []
-        for split, y in split_labels.items():
+        for split, (y, order, in_file_order, by_subject) in split_labels.items():
             x = archive[f'x_{split}']
             if x.shape != (len(y), 300, 150) or x.dtype != np.float32:
                 raise ValueError(f'{split}: expected float32 [{len(y)}, 300, 150], got {x.shape} {x.dtype}')
+            names_key = f'names_{split}'
+            names = archive[names_key] if names_key in archive.files else None
+            if names is not None and (names.shape != y.shape or names.dtype.kind != 'U'):
+                raise ValueError(f'{split}: {names_key} must have one Unicode sample ID per label')
+            removed = 0
+            if order is None:
+                # Full-size exports can use all-zero rows for the official missing clips.
+                keep = np.empty(len(x), dtype=bool)
+                for start in range(0, len(x), 256):
+                    keep[start:start + 256] = np.any(x[start:start + 256] != 0, axis=(1, 2))
+                removed = len(x) - int(keep.sum())
+                expected_removed = len(x) - len(in_file_order)
+                removed_counts = np.bincount(y[~keep], minlength=60)
+                expected_counts = (np.bincount(y, minlength=60)
+                                   - np.bincount(in_file_order, minlength=60))
+                if removed != expected_removed or not np.array_equal(removed_counts, expected_counts):
+                    raise ValueError(f'{split}: full-size X-Sub export has {removed} zero skeletons; '
+                                     f'expected exactly {expected_removed} with the official missing-class '
+                                     'counts. Use a filtered NPZ or rebuild from raw sample IDs.')
+                x, y = x[keep], y[keep]
+                if names is not None:
+                    names = names[keep]
+                order = xsub_label_order(y, in_file_order, by_subject)
+            ids = 'unavailable'
+            if names is not None:
+                available = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+                expected_names = [name for name in available
+                                  if (int(name[9:12]) in train_subjects) == (split == 'train')]
+                if sorted(names) != sorted(expected_names):
+                    raise ValueError(f'{split}: {names_key} do not match the filtered official X-Sub sample IDs')
+                if not np.array_equal(y, [int(n[-3:]) - 1 for n in names]):
+                    raise ValueError(f'{split}: {names_key} and labels disagree row by row')
+                ids = 'verified'
             if audit:
+                print(f'NPZ {split}: labels={len(y)} class_counts_match_xsub=true '
+                      f'label_order={order} removed_empty={removed} sample_ids={ids}', flush=True)
                 audit_coordinates(x, split)
             splits.extend((x, y))
     return tuple(splits)
@@ -62,13 +104,16 @@ def validate_xsub_labels(one_hot, split, in_file_order, by_subject):
         details = ', '.join(f'A{i + 1:03d}={actual[i]}/{expected[i]}' for i in mismatches[:8])
         raise ValueError(f'{split}: X-Sub counts differ in {mismatches.size} classes (actual/expected: {details})')
 
+    return labels, xsub_label_order(labels, in_file_order, by_subject)
+
+
+def xsub_label_order(labels, in_file_order, by_subject):
     # Other valid producers may reorder samples. Always pair coordinates with the NPZ's labels.
-    order = 'other'
     if np.array_equal(labels, by_subject):
-        order = 'subject_grouped'
-    elif np.array_equal(labels, in_file_order):
-        order = 'source_file'
-    return labels, order
+        return 'subject_grouped'
+    if np.array_equal(labels, in_file_order):
+        return 'source_file'
+    return 'other'
 
 
 def audit_coordinates(x, split):
