@@ -11,14 +11,42 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from calibrate_paper_ntu60 import PAIR_GRID, gate_key, select_coefficients
 from evaluate_state_ablation import PROFILES, export_results, joint_major, score_batch
 from evaluate_frame_occlusion import input_views
 from frame_occlusion_report import FRAME_COUNTS
 from state_ablation import (ScanInputs, cadence_and_elapsed, gated_write_scan, interpolated_views, masked_scan,
-                            repaired_velocity, sampled_interpolated_views)
+                            interpolate_targets, repaired_velocity, sampled_interpolated_views, source_gated_write_scan)
 
 
 class StateAblationTest(unittest.TestCase):
+    def test_nearest_and_linear_share_endpoint_sources(self):
+        frames = np.array([0, 2, 4, 6, 4, 1, 4])
+        tracks = np.array([0, 0, 0, 0, 1, 1, 2])
+        poses = np.array([[2], [999], [999], [8], [999], [4], [999]], dtype=np.float32)
+        targets = np.array([1, 2, 4, 6])
+        linear, linear_source = interpolate_targets(poses, frames, tracks, targets, 2, 3)
+        nearest, nearest_source = interpolate_targets(poses, frames, tracks, targets, 2, 3, nearest=True)
+        np.testing.assert_array_equal(linear.ravel(), [4, 6, 4, 0])
+        np.testing.assert_array_equal(nearest.ravel(), [2, 8, 4, 0])
+        np.testing.assert_array_equal(linear_source, [2, 2, 1, 0])
+        np.testing.assert_array_equal(nearest_source, linear_source)
+
+    def test_source_gate_and_selection_keep_ungated_positions_and_prefer_global_ties(self):
+        inputs = ScanInputs(*(torch.ones(1, 1, 3) * k for k in range(1, 6)))
+        with patch('state_ablation.run_scan') as scan:
+            source_gated_write_scan(None, inputs, torch.tensor([[0, 1, 2]]), torch.tensor([1., 0.25, 0.5]))
+        _, current, delta, write, read, gate = scan.call_args.args
+        torch.testing.assert_close(write.flatten(), torch.tensor([3., .75, 1.5]))
+        self.assertIs(delta, inputs.delta)
+        self.assertIs(read, inputs.read)
+        validation = {gate_key(pair): np.zeros(3, dtype=bool) for pair in PAIR_GRID}
+        best, _, picked = select_coefficients(validation)
+        self.assertEqual((best, picked), ((.5, .5), 'best_global_gate'))
+        validation[gate_key((.25, .75))][0] = True
+        best, source, picked = select_coefficients(validation)
+        self.assertEqual((source, picked), ((.25, .75), 'source_gate'))
+
     def test_interpolation_uses_unsampled_same_track_anchors_and_ignores_hidden_poses(self):
         frames = np.array([[0, -1, 2, 2, 5, 5, 8, 8, 11, -1, -1, -1]])
         tracks = np.array([[0, -1, 0, 1, 0, 2, 0, 1, 0, -1, -1, -1]])

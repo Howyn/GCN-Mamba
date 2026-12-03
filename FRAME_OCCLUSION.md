@@ -207,3 +207,11 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
 如果已有 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，重训入口直接复用。否则从现有 CTR-GCN NPZ 读取训练坐标，逐条用原始骨架确认样本 ID，只保存小型索引 `ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz`。训练前校验当前训练坐标和标签的 SHA-256。`TRAIN_ID_AUDIT` 表示正在核对样本，`SUBJECT_TRAIN_START` 表示开始重训，进度均在 `run.log`。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。
 
 如果迁移了 AutoDL 文件位置，用绝对路径设置 `NTU60_NPZ`、`NTU60_RAW_DIR`、`GCN_MAMBA_PYTHON` 或 `NTU60_SHARED_PROTOCOL`。默认 NPZ 不存在时，先检查 `ntu60/ntu/NTU60_CS.npz`。只有 SHA-256 匹配历史文件时才用 NPZ。否则入口打印 `RAW_DATA_FALLBACK`，检查所需 `.skeleton` 文件，再直接在内存重建各分区。训练仅重建官方训练分区。评测核对官方测试 ID、标签、原始帧时间轴和已保存的人员采样位置，沿用原窗口清单。结果中会记录坐标来自原始骨架以及重新计算的坐标指纹。该分支无需额外的完整 NPZ，反复评测会重新读取原始骨架。
+
+## 小论文固定实验
+
+`bash run_paper_ntu60_autodl.sh RUN_DIRECTORY TRAIN_AUDIT_DIRECTORY` 复用训练种子 1337、第 92 轮权重。先在留出的 3,939 条训练集内验证样本上，用固定遮挡种子 3107 校准门控。比较五个全局系数和不同的单端、双端系数组合。按验证集 30–50 帧 Top-1 均值选择全局系数和来源系数，并先将选定的方法写入 `locked_config.json`。
+
+随后只用预定的官方测试遮挡种子 2029 跑六档，对比置零、仅采样帧插值、最近姿态填补、原始时间轴线性插值、固定 0.5、验证集最优全局系数和来源门控。最近姿态与线性插值共用原始时间轴上的可见端点。七组共享权重、可见原点、采样和遮挡窗口。汇总见 `results/paper_results.md`、`test_comparison.csv` 和 `test_paired_long_gap.csv`。
+
+完成标志为 `PAPER_NTU60_OK seed=2029 samples=16487`。结果与校验文件写齐后请求关机。将 `AUTO_SHUTDOWN=0` 放在启动命令前可以保留实例运行。

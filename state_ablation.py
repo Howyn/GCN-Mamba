@@ -28,9 +28,9 @@ def recenter_visible_poses(sequences, raw_frames, origin_frames, starts, widths)
     return recentered
 
 
-def interpolate_targets(poses, frames, tracks, targets, start, width):
+def interpolate_targets(poses, frames, tracks, targets, start, width, nearest=False):
     values = np.zeros_like(poses[targets])
-    filled = np.zeros(len(targets), dtype=bool)
+    anchor_counts = np.zeros(len(targets), dtype=np.uint8)
     target_tracks = tracks[targets]
     for track in np.unique(target_tracks[target_tracks >= 0]):
         same_track = (tracks == track) & (frames >= 0)
@@ -43,28 +43,28 @@ def interpolate_targets(poses, frames, tracks, targets, start, width):
             left = before[frames[before].argmax()]
             right = after[frames[after].argmin()]
             weights = (frames[targets[selected]] - frames[left]) / (frames[right] - frames[left])
-            values[selected] = poses[left] + weights[:, None] * (poses[right] - poses[left])
-        elif before.size:
-            values[selected] = poses[before[frames[before].argmax()]]
-        elif after.size:
-            values[selected] = poses[after[frames[after].argmin()]]
-        else:
-            continue
-        filled[selected] = True
-    return values, filled
+            values[selected] = (poses[np.where(weights <= 0.5, left, right)] if nearest
+                                else poses[left] + weights[:, None] * (poses[right] - poses[left]))
+            anchor_counts[selected] = 2
+        elif before.size or after.size:
+            anchor = before[frames[before].argmax()] if before.size else after[frames[after].argmin()]
+            values[selected] = poses[anchor]
+            anchor_counts[selected] = 1
+    return values, anchor_counts
 
 
-def interpolated_views(batch, sequences, slots, missing, raw_frames, track_ids, starts, widths):
+def interpolated_views(batch, sequences, slots, missing, raw_frames, track_ids, starts, widths, *, nearest=False,
+                       distinguish_sources=False):
     """Interpolate sampled targets using all visible observations on the original timeline."""
     repaired = batch.copy()
-    filled = np.zeros_like(missing)
+    anchor_counts = np.zeros(missing.shape, dtype=np.uint8)
     for i in np.flatnonzero(missing.any(axis=(1, 2))):
         views, steps = np.nonzero(missing[i])
         targets = slots[i, views, steps]
         poses = sequences[i].reshape(-1, 75)
-        repaired[i, views, steps], filled[i, views, steps] = interpolate_targets(
-            poses, raw_frames[i], track_ids[i], targets, starts[i], widths[i])
-    return repaired, filled
+        repaired[i, views, steps], anchor_counts[i, views, steps] = interpolate_targets(
+            poses, raw_frames[i], track_ids[i], targets, starts[i], widths[i], nearest=nearest)
+    return repaired, anchor_counts if distinguish_sources else anchor_counts != 0
 
 
 def sampled_interpolated_views(batch, frames, tracks, missing, starts, widths):
@@ -160,6 +160,13 @@ def gated_write_scan(mamba, inputs, filled, strength):
     current, delta, write, read, gate = inputs
     write = torch.where(filled[:, None, :], strength * write, write)
     return run_scan(mamba, current, delta, write, read, gate)
+
+
+def source_gated_write_scan(mamba, inputs, anchor_counts, coefficients):
+    """Select weights for unfilled, single-anchor and double-anchor inputs respectively."""
+    current, delta, write, read, gate = inputs
+    strengths = coefficients[anchor_counts.long()]
+    return run_scan(mamba, current, delta, write * strengths[:, None, :], read, gate)
 
 
 def run_scan(mamba, current, delta, write, read, gate):
