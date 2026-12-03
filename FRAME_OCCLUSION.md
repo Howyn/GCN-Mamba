@@ -178,15 +178,16 @@ MODE=explore
 
 ## 可见原点审计与正式复测
 
-`run_formal_ntu60_autodl.sh` 支持两种模式，沿用原始测试 NPZ、保存的五视角采样和 seed 2026 的逐样本窗口。
+`run_formal_ntu60_autodl.sh` 支持三种模式，沿用原始测试 NPZ、保存的五视角采样和 seed 2026 的逐样本窗口。
 
 - `audit` 复用历史权重，分别跑原 SGN 原点和可见原点，只用 seed 2026。`statistics/normalization_audit.csv` 提供各档、各方法及原参考帧可见或被遮子集的修正前后 Top-1。
+- `train-audit` 先以训练种子 1337 跑 160 轮，按内部验证选新权重。再固定该权重和 seed 2026 的采样窗口，在官方测试集对比原 SGN 原点和可见原点。训练日志在 `train-1337/train.log`，两份全量结果在 `original-origin/`、`visible-origin/`，对照结果在 `statistics/normalization_audit.csv`。
 - `formal` 从原始骨架构建只含官方训练分区的带 ID NPZ。使用被试 9、18、34、38 做内部验证，其余 16 人训练。三个训练种子 1337、1338、1339 均按干净内部验证 Top-1 选权重。训练阶段只读训练分区。方案固定后，才用官方测试分区和窗口种子 2026、2027、2028 跑配对评测。
 
 原参考帧可见时，坐标继续使用原有原点。原参考帧被遮时，从首位人体的首个可见原始帧取第 2 个关节重新平移，首位人体完全不可见时使用其他可见人体。若窗外无人可见，缺失输入保留零值。插值仍只取可见端点。该修正保留干净序列重建的 SGN 人员槽位、轨迹及采样位置，因此实验仍属于已知掩码的离线固定采样设置。
 
 ```bash
-MODE=audit  # 正式重训和复测改为 formal
+MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复测
 (
   set -e
   BASE=/root/autodl-tmp

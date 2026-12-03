@@ -139,7 +139,11 @@ def report(directories, output, draws, audit_before=None):
                               method_mean_top1=dict(zip(METHODS, score_by_weight.mean(axis=0).tolist())),
                               method_sd_across_training_seeds=dict(zip(METHODS, score_by_weight.std(axis=0, ddof=1).tolist()))
                               if len(weights) > 1 else None)
-    result = dict(analysis='exploratory_normalization_audit' if audit_before else 'formal_paired_evaluation',
+    analysis = 'formal_paired_evaluation'
+    if audit_before:
+        analysis = ('independent_checkpoint_normalization_audit' if first['independent_validation']
+                    else 'exploratory_normalization_audit')
+    result = dict(analysis=analysis,
                   bootstrap_draws=draws, bootstrap_scope='test participants; conditional on evaluated weights and masks',
                   n_subjects=len(np.unique(subjects)), samples=len(names), primary_metric='long_gap', **report)
     (output / 'paired_summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

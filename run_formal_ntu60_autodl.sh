@@ -8,12 +8,12 @@ TEST="$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"
 TRAIN="$BASE/ntu60/ntu/NTU60_CS_sgn_train_named.npz"
 SHARED="$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"
 HISTORICAL="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
-RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|formal]}" && pwd)
+RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|train-audit|formal]}" && pwd)
 MODE=${2:-formal}
 AUTO_SHUTDOWN=${AUTO_SHUTDOWN:-1}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-[[ "$MODE" == audit || "$MODE" == formal ]] || { echo "Unknown mode $MODE" >&2; exit 2; }
+[[ "$MODE" == audit || "$MODE" == train-audit || "$MODE" == formal ]] || { echo "Unknown mode $MODE" >&2; exit 2; }
 [[ "$AUTO_SHUTDOWN" == 0 || "$AUTO_SHUTDOWN" == 1 ]] || exit 2
 [[ ! -e "$RUN/run.log" ]] || { echo "Run directory already in use: $RUN" >&2; exit 1; }
 exec >> "$RUN/run.log" 2>&1
@@ -34,29 +34,44 @@ git log -1 --oneline
 printf '%s\n' "$$" > "$RUN/pid"
 EVAL=(--data-path "$TEST" --raw-dir "$RAW" --shared-sampling "$SHARED" --profile interpolation-gate --batch-size 32)
 
-if [[ "$MODE" == audit ]]; then
-    [[ -r "$HISTORICAL" ]] || { echo "Missing historical checkpoint $HISTORICAL"; exit 1; }
-    "$PY" -u evaluate_state_ablation.py "${EVAL[@]}" --allow-historical-weights --checkpoint "$HISTORICAL" \
-        --mask-seeds 2026 --visible-origin --limit 32 --output "$RUN/smoke"
-    "$PY" -u evaluate_state_ablation.py "${EVAL[@]}" --allow-historical-weights --checkpoint "$HISTORICAL" \
-        --mask-seeds 2026 --output "$RUN/original-origin"
-    "$PY" -u evaluate_state_ablation.py "${EVAL[@]}" --allow-historical-weights --checkpoint "$HISTORICAL" \
-        --mask-seeds 2026 --visible-origin --output "$RUN/visible-origin"
+audit_normalization() {
+    local checkpoint=$1
+    shift
+    local options=("${EVAL[@]}" --checkpoint "$checkpoint" --mask-seeds 2026 "$@")
+    echo "ORIGIN_AUDIT_START $(date -Is) checkpoint=$checkpoint"
+    "$PY" -u evaluate_state_ablation.py "${options[@]}" --visible-origin --limit 32 --output "$RUN/smoke"
+    "$PY" -u evaluate_state_ablation.py "${options[@]}" --output "$RUN/original-origin"
+    "$PY" -u evaluate_state_ablation.py "${options[@]}" --visible-origin --output "$RUN/visible-origin"
     "$PY" -u report_formal_ntu60.py --runs "$RUN/visible-origin" --audit-before "$RUN/original-origin" \
         --output "$RUN/statistics"
-else
+    [[ -s "$RUN/statistics/normalization_audit.csv" ]]
+}
+
+train_subject_split() {
     if [[ ! -e "$TRAIN" ]]; then
         "$PY" -u prepare_ntu60_cs.py --train-only --raw-dir "$RAW" --output "$TRAIN"
     fi
-    TRAIN_SEEDS=(1337 1338 1339)
-    for seed in "${TRAIN_SEEDS[@]}"; do
-        mkdir "$RUN/train-$seed"
+    local seed train_dir
+    for seed in "$@"; do
+        train_dir="$RUN/train-$seed"
+        mkdir "$train_dir"
         "$PY" -u main_Mamba.py --train 1 --case 0 --seg 20 --subject-validation --batch-size 64 --max-epochs 160 \
             --workers 4 --lr 0.001 --weight-decay 0.0001 --seed "$seed" --network "$(basename "$RUN")-$seed" \
-            --data-path "$TRAIN" --checkpoint "$RUN/train-$seed/best.pth" | tee "$RUN/train-$seed/train.log"
-        grep -q "^SUBJECT_TRAIN_OK seed=$seed epochs=160 best_epoch=" "$RUN/train-$seed/train.log"
-        [[ -s "$RUN/train-$seed/best.pth" && -s "$RUN/train-$seed/subject_split.npz" ]]
+            --data-path "$TRAIN" --checkpoint "$train_dir/best.pth" |& tee "$train_dir/train.log"
+        grep -Eq "^SUBJECT_TRAIN_OK seed=$seed epochs=160 best_epoch=[1-9][0-9]*$" "$train_dir/train.log"
+        [[ -s "$train_dir/best.pth" && -s "$train_dir/subject_split.npz" ]]
     done
+}
+
+if [[ "$MODE" == audit ]]; then
+    [[ -r "$HISTORICAL" ]] || { echo "Missing historical checkpoint $HISTORICAL"; exit 1; }
+    audit_normalization "$HISTORICAL" --allow-historical-weights
+elif [[ "$MODE" == train-audit ]]; then
+    train_subject_split 1337
+    audit_normalization "$RUN/train-1337/best.pth"
+else
+    TRAIN_SEEDS=(1337 1338 1339)
+    train_subject_split "${TRAIN_SEEDS[@]}"
     "$PY" -u evaluate_state_ablation.py "${EVAL[@]}" --checkpoint "$RUN/train-1337/best.pth" \
         --mask-seeds 2026 --visible-origin --limit 32 --output "$RUN/smoke"
     RESULTS=()
@@ -69,7 +84,6 @@ else
 fi
 
 [[ -s "$RUN/statistics/paired_summary.json" && -s "$RUN/statistics/paired_by_condition.csv" ]]
-if [[ "$MODE" == audit ]]; then [[ -s "$RUN/statistics/normalization_audit.csv" ]]; fi
 echo "FORMAL_NTU60_OK mode=$MODE run=$RUN"
 if [[ "$AUTO_SHUTDOWN" == 1 ]]; then
     echo "SHUTDOWN_REQUESTED $(date -Is) results=$RUN/statistics"
