@@ -12,12 +12,12 @@ TRAIN="$BASE/ntu60/ntu/NTU60_CS_sgn_train_named.npz"
 TRAIN_IDS="$BASE/ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz"
 SHARED=${NTU60_SHARED_PROTOCOL:-"$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"}
 HISTORICAL="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
-RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|train-audit|formal]}" && pwd)
+RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|train-audit|confirm-gate|formal]}" && pwd)
 MODE=${2:-formal}
 AUTO_SHUTDOWN=${AUTO_SHUTDOWN:-1}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-[[ "$MODE" == audit || "$MODE" == train-audit || "$MODE" == formal ]] || { echo "Unknown mode $MODE" >&2; exit 2; }
+[[ "$MODE" == audit || "$MODE" == train-audit || "$MODE" == confirm-gate || "$MODE" == formal ]] || { echo "Unknown mode $MODE" >&2; exit 2; }
 [[ "$AUTO_SHUTDOWN" == 0 || "$AUTO_SHUTDOWN" == 1 ]] || exit 2
 [[ ! -e "$RUN/run.log" ]] || { echo "Run directory already in use: $RUN" >&2; exit 1; }
 exec >> "$RUN/run.log" 2>&1
@@ -45,8 +45,34 @@ cd -- "$REPO"
 echo "START $(date -Is) mode=$MODE run=$RUN"
 git log -1 --oneline
 printf '%s\n' "$$" > "$RUN/pid"
+REFERENCE_SOURCE=auto
+if [[ "$MODE" == confirm-gate ]]; then
+    PRIOR=$(cd -- "${3:?confirm-gate requires the completed train-audit directory}" && pwd)
+    CHECKPOINT="$PRIOR/train-1337/best.pth"
+    for file in "$CHECKPOINT" "$PRIOR/visible-origin/summary.json" "$PRIOR/visible-origin/predictions.csv"; do
+        [[ -s "$file" ]] || { echo "Missing previous run artifact: $file" >&2; exit 1; }
+    done
+    REFERENCE_SOURCE=$("$PY" - "$PRIOR/visible-origin/summary.json" "$CHECKPOINT" "$SHARED/sampling.npz" <<'PYTHON'
+import json
+import sys
+from evaluate_frame_occlusion import sha256
+
+summary_path, checkpoint, sampling = sys.argv[1:]
+with open(summary_path, encoding='utf-8') as source:
+    prior = json.load(source)
+if (not prior.get('full_xsub') or not prior.get('independent_validation')
+        or prior.get('normalization') != 'visible_origin' or prior.get('mask_seeds') != [2026]
+        or prior.get('interpolation_write_strength') != 0.5
+        or prior.get('checkpoint_sha256') != sha256(checkpoint)
+        or prior.get('sampling_sha256') != sha256(sampling)):
+    sys.exit('Previous run must match its independently selected checkpoint, sampling and seed 2026 protocol.')
+print('raw' if prior.get('data_source') == 'raw_sgn_coordinates' else 'npz')
+PYTHON
+    )
+    echo "GATE_CONFIRM_START checkpoint=$CHECKPOINT prior_source=$REFERENCE_SOURCE mask_seeds=2027,2028"
+fi
 DATA_SOURCE=raw
-if [[ -f "$TEST" && -r "$TEST" ]]; then
+if [[ "$REFERENCE_SOURCE" != raw && -f "$TEST" && -r "$TEST" ]]; then
     echo "SHARED_DATA_CHECK_START $(date -Is) data=$TEST"
     DATA_SOURCE=$("$PY" - "$TEST" "$SHARED/summary.json" <<'PYTHON'
 import hashlib
@@ -64,6 +90,10 @@ print('npz' if digest.hexdigest() == expected else 'raw')
 PYTHON
 )
 fi
+if [[ "$REFERENCE_SOURCE" == npz && "$DATA_SOURCE" != npz ]]; then
+    echo "Gate confirmation requires the same audited NPZ as the prior run. Set NTU60_NPZ to its path." >&2
+    exit 1
+fi
 if [[ "$DATA_SOURCE" == npz ]]; then
     echo "SHARED_DATA_CHECK_OK path=$TEST"
     COORDINATES=(--data-path "$TEST")
@@ -75,7 +105,7 @@ import sys
 from data import NTU60_STATS, NTU60_TRAIN_SUBJECTS
 
 raw, mode, named_train = sys.argv[1:]
-need_training_raw = mode != 'audit' and not Path(named_train).is_file()
+need_training_raw = mode in ('train-audit', 'formal') and not Path(named_train).is_file()
 available = {path.stem for path in Path(raw).glob('*.skeleton')}
 official = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
 missing = [name for name in official if name not in available
@@ -137,6 +167,12 @@ if [[ "$MODE" == audit ]]; then
 elif [[ "$MODE" == train-audit ]]; then
     train_subject_split 1337
     audit_normalization "$RUN/train-1337/best.pth"
+elif [[ "$MODE" == confirm-gate ]]; then
+    "$PY" -u evaluate_state_ablation.py "${EVAL[@]}" --checkpoint "$CHECKPOINT" \
+        --mask-seeds 2027 2028 --visible-origin --output "$RUN/results"
+    "$PY" -u report_formal_ntu60.py --runs "$RUN/results" --reference-run "$PRIOR/visible-origin" \
+        --output "$RUN/statistics"
+    [[ -s "$RUN/statistics/gate_confirmation.md" && -s "$RUN/statistics/gate_confirmation.csv" ]]
 else
     TRAIN_SEEDS=(1337 1338 1339)
     train_subject_split "${TRAIN_SEEDS[@]}"

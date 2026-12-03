@@ -16,11 +16,36 @@ from data import NTUDataLoaders, load_ntu60_cs_npz
 from evaluate_frame_occlusion import sha256
 from evaluate_state_ablation import load_shared_sampling
 from frame_occlusion_report import FRAME_COUNTS
-from report_formal_ntu60 import METHODS, audit_rows, clustered_ci, report
+from report_formal_ntu60 import METHODS, audit_rows, clustered_ci, report, write_gate_confirmation
 from state_ablation import recenter_visible_poses
 
 
 class FormalNTU60Test(unittest.TestCase):
+    def test_confirmation_uses_separate_window_seeds_and_requires_the_same_checkpoint(self):
+        names = ['S001C001P003R001A001', 'S001C001P006R001A001']
+        subjects = np.array([3, 6])
+        shared = dict(data_sha256='data', sampling_sha256='sampling', checkpoint_sha256='weight',
+                      checkpoint_provenance={'training_seed': 1337}, views=5, frames_per_view=20,
+                      interpolation_write_strength=0.5, normalization='visible_origin', independent_validation=True)
+        previous, current = dict(shared, mask_seeds=[2026]), dict(shared, mask_seeds=[2027, 2028])
+        old_keys = [(0, 0)] + [(2026, frame) for frame in FRAME_COUNTS[1:]]
+        keys = [(0, 0)] + [(seed, frame) for seed in current['mask_seeds'] for frame in FRAME_COUNTS[1:]]
+        old_values = np.zeros((len(old_keys), 3, len(names)), dtype=np.int8)
+        values = np.zeros((len(keys), 3, len(names)), dtype=np.int8)
+        old_values[1:, 2, 0] = 1
+        values[6:, 1, :] = 1
+        with (TemporaryDirectory() as tmp,
+              patch('report_formal_ntu60.read_run', return_value=(previous, old_keys, old_values, None))):
+            out = Path(tmp)
+            write_gate_confirmation(out, out, names, subjects, current, keys, values, draws=1000)
+            with (out / 'gate_confirmation.csv').open(newline='', encoding='utf-8') as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([(row['mask_seed'], float(row['long_gap_gain_pp'])) for row in rows],
+                             [('2026', 50.), ('2027', 0.), ('2028', -100.)])
+            changed = dict(current, checkpoint_sha256='other')
+            with self.assertRaisesRegex(ValueError, 'identical weights'):
+                write_gate_confirmation(out, out, names, subjects, changed, keys, values, draws=1000)
+
     def test_shared_sampling_reuses_historical_windows_for_a_new_checkpoint(self):
         names = np.array(['S001C001P003R001A001'])
         labels = np.array([0])
