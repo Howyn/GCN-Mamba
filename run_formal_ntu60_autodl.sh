@@ -2,12 +2,12 @@
 set -euo pipefail
 
 BASE=/root/autodl-tmp
-PY="$BASE/venv-ctr-infer/bin/python"
-RAW="$BASE/ntu60/nturgbd_raw/nturgb+d_skeletons"
-TEST="$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"
+PY=${GCN_MAMBA_PYTHON:-"$BASE/venv-ctr-infer/bin/python"}
+RAW=${NTU60_RAW_DIR:-"$BASE/ntu60/nturgbd_raw/nturgb+d_skeletons"}
+TEST=${NTU60_NPZ:-"$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"}
 TRAIN="$BASE/ntu60/ntu/NTU60_CS_sgn_train_named.npz"
 TRAIN_IDS="$BASE/ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz"
-SHARED="$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"
+SHARED=${NTU60_SHARED_PROTOCOL:-"$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"}
 HISTORICAL="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
 RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|train-audit|formal]}" && pwd)
 MODE=${2:-formal}
@@ -20,7 +20,20 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 exec >> "$RUN/run.log" 2>&1
 trap 'rc=$?; if (( rc != 0 )); then echo "FAILED exit=$rc run=$RUN" >&2; fi' EXIT
 
-[[ -x "$PY" && -d "$RAW" && -r "$TEST" ]] || { echo 'Missing Python, test NPZ or raw skeletons'; exit 1; }
+missing=0
+if [[ ! -f "$PY" || ! -x "$PY" ]]; then
+    echo "MISSING_PYTHON path=$PY (GCN_MAMBA_PYTHON)" >&2
+    missing=1
+fi
+if [[ ! -d "$RAW" || ! -r "$RAW" || ! -x "$RAW" ]]; then
+    echo "MISSING_RAW_SKELETONS path=$RAW (NTU60_RAW_DIR)" >&2
+    missing=1
+fi
+if [[ ! -f "$TEST" || ! -r "$TEST" ]]; then
+    echo "MISSING_NTU60_NPZ path=$TEST (NTU60_NPZ)" >&2
+    missing=1
+fi
+(( missing == 0 )) || exit 1
 if [[ "$AUTO_SHUTDOWN" == 1 && ! -x /usr/bin/shutdown ]]; then
     echo 'Missing /usr/bin/shutdown. Set AUTO_SHUTDOWN=0 to keep the instance running.' >&2
     exit 1
@@ -33,6 +46,23 @@ cd -- "$REPO"
 echo "START $(date -Is) mode=$MODE run=$RUN"
 git log -1 --oneline
 printf '%s\n' "$$" > "$RUN/pid"
+echo "SHARED_DATA_CHECK_START $(date -Is) data=$TEST"
+"$PY" - "$TEST" "$SHARED/summary.json" <<'PYTHON'
+import hashlib
+import json
+import sys
+
+data_path, summary_path = sys.argv[1:]
+with open(summary_path, encoding='utf-8') as source:
+    expected = json.load(source)['data_sha256']
+digest = hashlib.sha256()
+with open(data_path, 'rb') as source:
+    for block in iter(lambda: source.read(1024**2), b''):
+        digest.update(block)
+if digest.hexdigest() != expected:
+    sys.exit(f'NTU60_NPZ_MISMATCH path={data_path}. Use the NPZ that generated the saved sampling and masks.')
+print('SHARED_DATA_CHECK_OK')
+PYTHON
 EVAL=(--data-path "$TEST" --raw-dir "$RAW" --shared-sampling "$SHARED" --profile interpolation-gate --batch-size 32)
 
 audit_normalization() {

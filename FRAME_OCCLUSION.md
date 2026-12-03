@@ -204,3 +204,5 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
 全量和统计成功后打印 `FORMAL_NTU60_OK` 并请求关机。需要保持实例运行时，在 `nohup` 前加 `AUTO_SHUTDOWN=0`。正式统计查看 `statistics/paired_summary.json` 和 `statistics/paired_by_condition.csv`。主指标是门控相对同输入插值的 30–50 帧 Top-1 平均差。置信区间以测试被试为重采样单位，条件是本次使用的训练权重及窗口集合。训练种子与遮挡种子的离散程度另行报告。
 
 如果已有 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，重训入口直接复用。否则从现有 CTR-GCN NPZ 读取训练坐标，逐条用原始骨架确认样本 ID，只保存小型索引 `ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz`。训练前校验当前训练坐标和标签的 SHA-256。`TRAIN_ID_AUDIT` 表示正在核对样本，`SUBJECT_TRAIN_START` 表示开始重训，进度均在 `run.log`。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。
+
+如果迁移了 AutoDL 文件位置，用绝对路径设置 `NTU60_NPZ`、`NTU60_RAW_DIR`、`GCN_MAMBA_PYTHON` 或 `NTU60_SHARED_PROTOCOL`。启动时日志会分别显示缺失路径，并先核对 NPZ 和保存采样的文件 SHA-256，再开始训练。
