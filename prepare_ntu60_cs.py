@@ -69,6 +69,33 @@ def read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=False, captur
     return (*result, origin_frame) if capture_origin else result
 
 
+def fill_skeleton_row(row, joints, name):
+    frames, channels = joints.shape
+    if (not 0 < frames <= len(row) or channels not in (75, 150)
+            or not np.isfinite(joints).all() or not np.any(joints)):
+        raise ValueError(f'{name}: unusable skeleton after SGN preprocessing, shape={joints.shape}')
+    row.fill(0)
+    row[:frames, :channels] = joints
+
+
+def load_raw_training_split(raw_dir):
+    """Decode only the official training samples into one in-memory array."""
+    raw_dir = Path(raw_dir).resolve()
+    all_names = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+    names = np.array([name for name in sorted(all_names, key=lambda value: int(value[9:12]))
+                      if int(name[9:12]) in NTU60_TRAIN_SUBJECTS])
+    labels = np.array([int(name[-3:]) - 1 for name in names])
+    coordinates = np.empty((len(names), 300, 150), dtype=np.float32)
+    with tempfile.TemporaryDirectory(prefix='ntu60-train-ram-') as temp:
+        with load_sgn_preprocessing(Path(temp)) as preprocessing:
+            for i, name in enumerate(names):
+                joints, _ = read_sgn_sequence(raw_dir, name, preprocessing)
+                fill_skeleton_row(coordinates[i], joints, name)
+                if (i + 1) % 1000 == 0 or i + 1 == len(names):
+                    print(f'RAW_TRAIN_LOAD {i + 1}/{len(names)}', flush=True)
+    return coordinates, labels, names
+
+
 def write_split(archive, split, names, raw_dir, preprocessing):
     dtype = np.dtype('<f4')
     row = np.zeros((300, 150), dtype=dtype)
@@ -77,11 +104,7 @@ def write_split(archive, split, names, raw_dir, preprocessing):
             descr=dtype.str, fortran_order=False, shape=(len(names), *row.shape)))
         for index, name in enumerate(names, start=1):
             joints, _ = read_sgn_sequence(raw_dir, name, preprocessing)
-            frames, channels = joints.shape
-            if not 0 < frames <= len(row) or not np.isfinite(joints).all() or not np.any(joints):
-                raise ValueError(f'{name}: unusable skeleton after SGN preprocessing, shape={joints.shape}')
-            row.fill(0)
-            row[:frames, :channels] = joints
+            fill_skeleton_row(row, joints, name)
             target.write(row.tobytes())
             if index == len(names) or index % 1000 == 0:
                 print(f'PREPARE {split} {index}/{len(names)}', flush=True)

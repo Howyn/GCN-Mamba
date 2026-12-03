@@ -205,4 +205,4 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
 
 如果已有 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，重训入口直接复用。否则从现有 CTR-GCN NPZ 读取训练坐标，逐条用原始骨架确认样本 ID，只保存小型索引 `ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz`。训练前校验当前训练坐标和标签的 SHA-256。`TRAIN_ID_AUDIT` 表示正在核对样本，`SUBJECT_TRAIN_START` 表示开始重训，进度均在 `run.log`。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。
 
-如果迁移了 AutoDL 文件位置，用绝对路径设置 `NTU60_NPZ`、`NTU60_RAW_DIR`、`GCN_MAMBA_PYTHON` 或 `NTU60_SHARED_PROTOCOL`。启动时日志会分别显示缺失路径，并先核对 NPZ 和保存采样的文件 SHA-256，再开始训练。
+如果迁移了 AutoDL 文件位置，用绝对路径设置 `NTU60_NPZ`、`NTU60_RAW_DIR`、`GCN_MAMBA_PYTHON` 或 `NTU60_SHARED_PROTOCOL`。默认 NPZ 不存在时，先检查 `ntu60/ntu/NTU60_CS.npz`。只有 SHA-256 匹配历史文件时才用 NPZ。否则入口打印 `RAW_DATA_FALLBACK`，检查所需 `.skeleton` 文件，再直接在内存重建各分区。训练仅重建官方训练分区。评测核对官方测试 ID、标签、原始帧时间轴和已保存的人员采样位置，沿用原窗口清单。结果中会记录坐标来自原始骨架以及重新计算的坐标指纹。该分支无需额外的完整 NPZ，反复评测会重新读取原始骨架。

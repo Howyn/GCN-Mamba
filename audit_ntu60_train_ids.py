@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from data import NTU60_STATS, NTU60_TRAIN_SUBJECTS, load_ntu60_cs_npz, train_split_sha256
+from data import NTU60_STATS, NTU60_TRAIN_SUBJECTS, load_ntu60_cs_npz, skeleton_split_sha256
 from evaluate_frame_occlusion import verified_sgn_sequence
 from prepare_ntu60_cs import load_sgn_preprocessing
 
@@ -35,7 +35,7 @@ def audit(data_path, raw_dir, output):
                 if (i + 1) % 1000 == 0 or i + 1 == len(names):
                     print(f'TRAIN_ID_AUDIT {i + 1}/{len(names)}', flush=True)
         index = scratch / 'train_ids.npz'
-        np.savez_compressed(index, sample_ids=names, train_sha256=train_split_sha256(x, y))
+        np.savez_compressed(index, sample_ids=names, train_sha256=skeleton_split_sha256(x, y))
         os.link(index, output)
     print(f'TRAIN_ID_AUDIT_OK samples={len(names)} index={output}', flush=True)
 

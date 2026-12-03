@@ -5,6 +5,9 @@ BASE=/root/autodl-tmp
 PY=${GCN_MAMBA_PYTHON:-"$BASE/venv-ctr-infer/bin/python"}
 RAW=${NTU60_RAW_DIR:-"$BASE/ntu60/nturgbd_raw/nturgb+d_skeletons"}
 TEST=${NTU60_NPZ:-"$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"}
+if [[ -z ${NTU60_NPZ:-} && ! -r "$TEST" && -f "$BASE/ntu60/ntu/NTU60_CS.npz" ]]; then
+    TEST="$BASE/ntu60/ntu/NTU60_CS.npz"
+fi
 TRAIN="$BASE/ntu60/ntu/NTU60_CS_sgn_train_named.npz"
 TRAIN_IDS="$BASE/ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz"
 SHARED=${NTU60_SHARED_PROTOCOL:-"$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"}
@@ -29,10 +32,6 @@ if [[ ! -d "$RAW" || ! -r "$RAW" || ! -x "$RAW" ]]; then
     echo "MISSING_RAW_SKELETONS path=$RAW (NTU60_RAW_DIR)" >&2
     missing=1
 fi
-if [[ ! -f "$TEST" || ! -r "$TEST" ]]; then
-    echo "MISSING_NTU60_NPZ path=$TEST (NTU60_NPZ)" >&2
-    missing=1
-fi
 (( missing == 0 )) || exit 1
 if [[ "$AUTO_SHUTDOWN" == 1 && ! -x /usr/bin/shutdown ]]; then
     echo 'Missing /usr/bin/shutdown. Set AUTO_SHUTDOWN=0 to keep the instance running.' >&2
@@ -46,8 +45,10 @@ cd -- "$REPO"
 echo "START $(date -Is) mode=$MODE run=$RUN"
 git log -1 --oneline
 printf '%s\n' "$$" > "$RUN/pid"
-echo "SHARED_DATA_CHECK_START $(date -Is) data=$TEST"
-"$PY" - "$TEST" "$SHARED/summary.json" <<'PYTHON'
+DATA_SOURCE=raw
+if [[ -f "$TEST" && -r "$TEST" ]]; then
+    echo "SHARED_DATA_CHECK_START $(date -Is) data=$TEST"
+    DATA_SOURCE=$("$PY" - "$TEST" "$SHARED/summary.json" <<'PYTHON'
 import hashlib
 import json
 import sys
@@ -59,11 +60,33 @@ digest = hashlib.sha256()
 with open(data_path, 'rb') as source:
     for block in iter(lambda: source.read(1024**2), b''):
         digest.update(block)
-if digest.hexdigest() != expected:
-    sys.exit(f'NTU60_NPZ_MISMATCH path={data_path}. Use the NPZ that generated the saved sampling and masks.')
-print('SHARED_DATA_CHECK_OK')
+print('npz' if digest.hexdigest() == expected else 'raw')
 PYTHON
-EVAL=(--data-path "$TEST" --raw-dir "$RAW" --shared-sampling "$SHARED" --profile interpolation-gate --batch-size 32)
+)
+fi
+if [[ "$DATA_SOURCE" == npz ]]; then
+    echo "SHARED_DATA_CHECK_OK path=$TEST"
+    COORDINATES=(--data-path "$TEST")
+else
+    echo "RAW_DATA_FALLBACK $(date -Is) historical_npz_unavailable_or_different=$TEST"
+    "$PY" - "$RAW" "$MODE" "$TRAIN" <<'PYTHON'
+from pathlib import Path
+import sys
+from data import NTU60_STATS, NTU60_TRAIN_SUBJECTS
+
+raw, mode, named_train = sys.argv[1:]
+need_training_raw = mode != 'audit' and not Path(named_train).is_file()
+available = {path.stem for path in Path(raw).glob('*.skeleton')}
+official = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+missing = [name for name in official if name not in available
+           and (need_training_raw or int(name[9:12]) not in NTU60_TRAIN_SUBJECTS)]
+if missing:
+    sys.exit(f'MISSING_NTU60_RECORDINGS count={len(missing)} path={raw} examples={", ".join(missing[:3])}')
+print('RAW_DATA_FALLBACK_FILES_OK')
+PYTHON
+    COORDINATES=(--coordinates-from-raw)
+fi
+EVAL=("${COORDINATES[@]}" --raw-dir "$RAW" --shared-sampling "$SHARED" --profile interpolation-gate --batch-size 32)
 
 audit_normalization() {
     local checkpoint=$1
@@ -83,6 +106,9 @@ train_subject_split() {
     if [[ -f "$TRAIN" ]]; then
         echo "TRAIN_DATA_REUSE $(date -Is) file=$TRAIN"
         training_options=(--data-path "$TRAIN")
+    elif [[ "$DATA_SOURCE" == raw ]]; then
+        echo "TRAIN_FROM_RAW_IN_MEMORY $(date -Is) raw=$RAW"
+        training_options=(--raw-train-dir "$RAW")
     else
         if [[ ! -e "$TRAIN_IDS" ]]; then
             echo "TRAIN_ID_AUDIT_START $(date -Is) data=$TEST index=$TRAIN_IDS"

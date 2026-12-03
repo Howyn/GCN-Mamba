@@ -40,6 +40,7 @@ parser.add_argument('--test-batch-size', type=int, default=32, help='Source clip
 parser.add_argument('--seed', type=int, default=1337)
 parser.add_argument('--subject-validation', action='store_true', help='Train on the named NPZ with held-out subjects; do not load test data')
 parser.add_argument('--train-id-manifest', help='Verified training row IDs for an existing CTR-GCN NPZ')
+parser.add_argument('--raw-train-dir', help='Decode the official NTU60 training skeletons in memory')
 
 
 def main(args):
@@ -47,6 +48,8 @@ def main(args):
         raise ValueError('--subject-validation is for training. Use the separate formal evaluation entry afterwards.')
     if args.train_id_manifest and not args.subject_validation:
         raise ValueError('--train-id-manifest requires --subject-validation')
+    if args.raw_train_dir and (not args.subject_validation or args.data_path or args.train_id_manifest):
+        raise ValueError('--raw-train-dir requires --subject-validation and is exclusive with NPZ inputs')
     if not torch.cuda.is_available():
         raise SystemExit('GCN-Mamba requires CUDA with a working mamba_ssm installation.')
     from model_Mamba import GCN_Mamba
@@ -72,7 +75,8 @@ def main(args):
     model = model.cuda()
     print('******** \n', args, '\n********** \n')
     ntu_loaders = NTUDataLoaders(args.dataset, args.case, seg=args.seg, data_path=args.data_path,
-                                 subject_validation=args.subject_validation, train_id_manifest=args.train_id_manifest)
+                                 subject_validation=args.subject_validation, train_id_manifest=args.train_id_manifest,
+                                 raw_train_dir=args.raw_train_dir)
     if not args.subject_validation:
         test_loader = ntu_loaders.get_test_loader(args.test_batch_size, args.workers, drop_last=False)
     if not args.train:

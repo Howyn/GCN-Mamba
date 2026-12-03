@@ -15,6 +15,7 @@ from data import NTUDataLoaders
 from evaluate_aclnet_occlusion import align_raw_frames, lookup_raw_poses, read_windows
 from evaluate_frame_occlusion import (apply_windows, build_sampling, evaluate, input_views,
                                       mask_windows, native_view_slots)
+from evaluate_state_ablation import rebuild_view_tracks
 from frame_occlusion_report import write_comparison
 from prepare_ntu60_cs import load_sgn_preprocessing, read_sgn_sequence
 
@@ -64,6 +65,12 @@ class FrameOcclusionTest(unittest.TestCase):
             x = np.zeros((1, 300, 150), dtype=np.float32)
             x[0, :len(sequence)] = sequence
             result = build_sampling(x, np.array([49]), np.array([name]), root, 1337, 'test-digest')
+            reconstructed = np.empty_like(x)
+            rebuild_view_tracks(reconstructed, [name], result, root, include_timeline=True, populate_coordinates=True)
+            np.testing.assert_array_equal(reconstructed, x)
+            result['observed_raw_frames'][0, 0] = 999
+            with self.assertRaisesRegex(ValueError, 'differs from the saved clean timeline'):
+                rebuild_view_tracks(reconstructed, [name], result, root, populate_coordinates=True)
             starts, widths = np.array([5]), np.array([8])
             sampled = result['view_raw_frames']
             missing = apply_windows(sampled, starts, widths)

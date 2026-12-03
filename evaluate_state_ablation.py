@@ -13,13 +13,14 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from data import NTU60_VAL_SUBJECTS, load_ntu60_cs_npz
+from data import (NTU60_STATS, NTU60_TRAIN_SUBJECTS, NTU60_VAL_SUBJECTS, load_ntu60_cs_npz,
+                  skeleton_split_sha256)
 from evaluate_aclnet_occlusion import read_windows
 from evaluate_frame_occlusion import (N_TEST, SEG, VIEWS, apply_windows, input_views, mask_windows, sha256,
                                       test_names, verified_sgn_sequence)
 from frame_occlusion_report import FRAME_COUNTS, write_csv
 from main_Mamba import load_model_weights
-from prepare_ntu60_cs import load_sgn_preprocessing
+from prepare_ntu60_cs import fill_skeleton_row, load_sgn_preprocessing, read_sgn_sequence
 from state_ablation import (cadence_and_elapsed, gated_write_scan, interpolated_views, masked_scan, prepare_scan,
                             recenter_visible_poses, repaired_velocity, sampled_interpolated_views)
 
@@ -91,11 +92,12 @@ def load_shared_sampling(args, names, labels):
     manifest = directory / 'mask_manifest.csv'
     sampling_file = directory / 'sampling.npz'
     previous = json.loads((directory / 'summary.json').read_text(encoding='utf-8'))
-    data_hash = sha256(args.data_path)
+    historical_hash = previous['data_sha256']
+    data_hash = sha256(args.data_path) if args.data_path is not None else historical_hash
     with np.load(sampling_file, allow_pickle=False) as archive:
         sampling = dict(archive)
     if (not previous.get('full_xsub') or previous.get('views') != VIEWS or previous.get('frames_per_view') != SEG
-            or previous.get('data_sha256') != data_hash or str(sampling['data_sha256']) != data_hash
+            or historical_hash != data_hash or str(sampling['data_sha256']) != historical_hash
             or int(sampling['sampling_seed']) != previous.get('sampling_seed')
             or sha256(manifest) != previous.get('mask_manifest_sha256')
             or not np.array_equal(sampling['sample_ids'], names) or not np.array_equal(sampling['labels'], labels)
@@ -126,11 +128,21 @@ def load_shared_sampling(args, names, labels):
                              for name, y, length, start, width in zip(names, labels, lengths, starts, widths))
     identities = dict(data_sha256=data_hash, checkpoint_sha256=sha256(args.checkpoint),
                       sampling_sha256=sha256(sampling_file), mask_manifest_sha256=sha256(path))
-    selected = {k: sampling[k][:limit] for k in ('person_slots', 'view_raw_frames')}
+    selected = {k: sampling[k][:limit] for k in ('person_slots', 'view_raw_frames', 'observed_raw_frames')}
     return names, labels, selected, windows, None, identities
 
 
-def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
+def official_saved_test_ids(reference):
+    all_names = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+    official = sorted(name for name in all_names if int(name[9:12]) not in NTU60_TRAIN_SUBJECTS)
+    with np.load(reference / 'sampling.npz', allow_pickle=False) as archive:
+        names, labels = archive['sample_ids'], archive['labels']
+    if sorted(names) != official or not np.array_equal(labels, [int(name[-3:]) - 1 for name in names]):
+        raise ValueError('Saved sample IDs and labels do not match the official test split')
+    return names, labels
+
+
+def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False, populate_coordinates=False):
     slots = sampling['person_slots']
     raw_views = sampling['view_raw_frames']
     tracks = np.full(slots.shape, -1, dtype=np.int16)
@@ -142,11 +154,22 @@ def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
         timeline = raw_frames, raw_tracks, origin_frames
     with TemporaryDirectory(prefix='gcn-mamba-tracks-') as tmp, load_sgn_preprocessing(Path(tmp)) as preprocessing:
         for i, name in enumerate(names):
-            _, frames, ids, *origin = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing,
-                                                            capture_tracks=True, capture_origin=include_timeline)
+            if populate_coordinates:
+                joints, frames, ids, *origin = read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=True,
+                                                                capture_origin=include_timeline)
+                fill_skeleton_row(x[i], joints, name)
+                occupied = np.any(x[i, :len(joints)].reshape(len(joints), 2, 75), axis=2)
+                observed = np.unique(frames[occupied])
+                saved_observed = sampling['observed_raw_frames'][i]
+                if not np.array_equal(observed, saved_observed[saved_observed >= 0]):
+                    raise ValueError(f'{name}: rebuilt raw timeline differs from the saved clean timeline')
+            else:
+                _, frames, ids, *origin = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing,
+                                                                capture_tracks=True, capture_origin=include_timeline)
             valid = slots[i] >= 0
             sampled = slots[i, valid]
             if (np.any(sampled >= frames.size) or np.any(ids.reshape(-1)[sampled] < 0)
+                    or (populate_coordinates and not occupied.ravel()[sampled].all())
                     or not np.array_equal(raw_views[i, valid], frames.reshape(-1)[sampled])):
                 raise ValueError(f'{name}: track mapping differs from the saved native views')
             tracks[i, valid] = ids.reshape(-1)[sampled]
@@ -321,13 +344,21 @@ def export_results(out, rows, identities, args, n, clean_difference):
 def evaluate(args):
     from model_Mamba import GCN_Mamba
 
-    x, y = load_ntu60_cs_npz(args.data_path, splits=('test',))
     loader = load_shared_sampling if args.shared_sampling is not None else load_protocol
-    names, labels, sampling, windows, reference, identities = loader(args, test_names(args.data_path, y), y)
-    x = x[:len(names)]
+    if args.coordinates_from_raw:
+        test_ids, y = official_saved_test_ids(args.shared_sampling)
+    else:
+        x, y = load_ntu60_cs_npz(args.data_path, splits=('test',))
+        test_ids = test_names(args.data_path, y)
+    names, labels, sampling, windows, reference, identities = loader(args, test_ids, y)
+    x = (np.empty((len(names), 300, 150), dtype=np.float32) if args.coordinates_from_raw else x[:len(names)])
     methods = PROFILES[args.profile]
     tracks, timeline = rebuild_view_tracks(x, names, sampling, args.raw_dir,
-                                           include_timeline='A_interpolation' in methods)
+                                           include_timeline='A_interpolation' in methods,
+                                           populate_coordinates=args.coordinates_from_raw)
+    if args.coordinates_from_raw:
+        identities.update(historical_npz_sha256=identities['data_sha256'],
+                          data_sha256=skeleton_split_sha256(x, labels), data_source='raw_sgn_coordinates')
     np.savez_compressed(args.output / 'sampled_tracks.npz', sample_ids=names, track_ids=tracks, **identities)
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -384,8 +415,11 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('data-path', 'raw-dir', 'checkpoint', 'output'):
+    for key in ('raw-dir', 'checkpoint', 'output'):
         parser.add_argument('--' + key, type=Path, required=True)
+    coordinates = parser.add_mutually_exclusive_group(required=True)
+    coordinates.add_argument('--data-path', type=Path)
+    coordinates.add_argument('--coordinates-from-raw', action='store_true')
     protocol = parser.add_mutually_exclusive_group(required=True)
     protocol.add_argument('--reference', type=Path)
     protocol.add_argument('--shared-sampling', type=Path)
@@ -397,6 +431,8 @@ def main():
     parser.add_argument('--decay-per-raw-frame', type=float, default=0.05)
     parser.add_argument('--limit', type=int)
     args = parser.parse_args()
+    if args.coordinates_from_raw and args.shared_sampling is None:
+        parser.error('--coordinates-from-raw requires --shared-sampling')
     if args.visible_origin and (args.shared_sampling is None or 'A_interpolation' not in PROFILES[args.profile]):
         parser.error('--visible-origin requires shared sampling and an interpolation profile')
     if (args.batch_size < 1 or not math.isfinite(args.decay_per_raw_frame) or args.decay_per_raw_frame <= 0

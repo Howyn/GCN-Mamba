@@ -49,6 +49,11 @@ class FormalNTU60Test(unittest.TestCase):
             args = SimpleNamespace(shared_sampling=reference, data_path=data_path, checkpoint=checkpoint,
                                    output=output, limit=None, mask_seeds=[2026, 2027, 2028])
             _, _, _, windows, baseline, hashes = load_shared_sampling(args, names, labels)
+            args.data_path = None
+            _, _, sampling, raw_windows, _, raw_hashes = load_shared_sampling(args, names, labels)
+            np.testing.assert_array_equal(raw_windows[2026, 50][0], windows[2026, 50][0])
+            np.testing.assert_array_equal(sampling['observed_raw_frames'], [[99]])
+            self.assertEqual(raw_hashes['data_sha256'], digest)
         self.assertEqual(len(windows), 16)
         self.assertEqual(windows[2026, 50][0].tolist(), [3])
         self.assertIsNone(baseline)
@@ -67,6 +72,12 @@ class FormalNTU60Test(unittest.TestCase):
         self.assertFalse(hasattr(loader, 'test_set'))
         self.assertIs(loader.train_set.dataset, loader.val_set.dataset)
         self.assertEqual(int(loader.val_set[0][0].item()), 60)
+        with (patch('prepare_ntu60_cs.load_raw_training_split', return_value=(x, y, names)) as raw,
+              patch('data.load_ntu60_cs_npz') as npz):
+            raw_loader = NTUDataLoaders('NTU', 0, subject_validation=True, raw_train_dir='raw')
+        raw.assert_called_once_with('raw')
+        npz.assert_not_called()
+        np.testing.assert_array_equal(raw_loader.val_names, loader.val_names)
 
     def test_verified_train_ids_reuse_source_without_a_coordinate_copy(self):
         names = ['S001C001P001R001A001', 'S001C001P009R001A002']

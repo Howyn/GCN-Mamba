@@ -14,8 +14,8 @@ NTU60_VAL_SUBJECTS = (9, 18, 34, 38)
 NTU60_STATS = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
 
 
-def train_split_sha256(x, y):
-    """Fingerprint the filtered training arrays without reading the test split."""
+def skeleton_split_sha256(x, y):
+    """Fingerprint a coordinate and label split without reading other arrays."""
     digest = sha256(np.asarray(x.shape, dtype='<i8').tobytes())
     for start in range(0, len(x), 64):
         block = np.ascontiguousarray(x[start:start + 64], dtype='<f4')
@@ -87,7 +87,7 @@ def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names
                 with np.load(train_id_manifest, allow_pickle=False) as id_manifest:
                     verified_names = id_manifest['sample_ids']
                     verified_hash = str(id_manifest['train_sha256'].item())
-                if verified_hash != train_split_sha256(x, y):
+                if verified_hash != skeleton_split_sha256(x, y):
                     raise ValueError('The verified training ID index belongs to a different coordinate or label export')
                 if names is not None and not np.array_equal(names, verified_names):
                     raise ValueError('Verified training IDs disagree with the IDs stored in the source NPZ')
@@ -176,12 +176,12 @@ class NTUDataset(Dataset):
 
 class NTUDataLoaders(object):
     def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None, subject_validation=False,
-                 train_id_manifest=None):
+                 train_id_manifest=None, raw_train_dir=None):
         self.dataset = dataset
         self.case = case
         self.aug = aug
         self.seg = seg
-        self.create_datasets(data_path, subject_validation, train_id_manifest)
+        self.create_datasets(data_path, subject_validation, train_id_manifest, raw_train_dir)
         if not subject_validation:
             self.train_set = NTUDataset(self.train_X, self.train_Y)
             self.val_set = NTUDataset(self.val_X, self.val_Y)
@@ -216,13 +216,20 @@ class NTUDataLoaders(object):
     def get_test_size(self):
         return len(self.test_Y)
 
-    def create_datasets(self, data_path=None, subject_validation=False, train_id_manifest=None):
+    def create_datasets(self, data_path=None, subject_validation=False, train_id_manifest=None, raw_train_dir=None):
         if subject_validation:
-            if (self.dataset, self.case) != ('NTU', 0) or not data_path or not str(data_path).lower().endswith('.npz'):
-                raise ValueError('Subject validation requires the named NTU60 X-Sub NPZ and --case 0')
+            if (self.dataset, self.case) != ('NTU', 0):
+                raise ValueError('Subject validation requires NTU60 X-Sub (--case 0)')
             self.metric = 'CS'
-            x, y, names = load_ntu60_cs_npz(data_path, splits=('train',), include_names=True,
-                                           train_id_manifest=train_id_manifest)
+            if raw_train_dir is not None:
+                from prepare_ntu60_cs import load_raw_training_split
+
+                x, y, names = load_raw_training_split(raw_train_dir)
+            else:
+                if not data_path or not str(data_path).lower().endswith('.npz'):
+                    raise ValueError('Subject validation requires a named or audited NPZ, or raw skeletons')
+                x, y, names = load_ntu60_cs_npz(data_path, splits=('train',), include_names=True,
+                                               train_id_manifest=train_id_manifest)
             val = np.isin([int(name[9:12]) for name in names], NTU60_VAL_SUBJECTS)
             if len(set(y[val])) != 60 or len(set(y[~val])) != 60:
                 raise ValueError('The subject validation split must cover all 60 classes on each side')
