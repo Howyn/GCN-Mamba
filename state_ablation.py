@@ -7,32 +7,52 @@ import torch
 from torch.nn import functional as F
 
 
+def interpolate_targets(poses, frames, tracks, targets, start, width):
+    values = np.zeros_like(poses[targets])
+    filled = np.zeros(len(targets), dtype=bool)
+    target_tracks = tracks[targets]
+    for track in np.unique(target_tracks[target_tracks >= 0]):
+        same_track = (tracks == track) & (frames >= 0)
+        before = np.flatnonzero(same_track & (frames < start))
+        after = np.flatnonzero(same_track & (frames >= start + width))
+        before = before[np.any(poses[before], axis=1)]
+        after = after[np.any(poses[after], axis=1)]
+        selected = target_tracks == track
+        if before.size and after.size:
+            left = before[frames[before].argmax()]
+            right = after[frames[after].argmin()]
+            weights = (frames[targets[selected]] - frames[left]) / (frames[right] - frames[left])
+            values[selected] = poses[left] + weights[:, None] * (poses[right] - poses[left])
+        elif before.size:
+            values[selected] = poses[before[frames[before].argmax()]]
+        elif after.size:
+            values[selected] = poses[after[frames[after].argmin()]]
+        else:
+            continue
+        filled[selected] = True
+    return values, filled
+
+
 def interpolated_views(batch, sequences, slots, missing, raw_frames, track_ids, starts, widths):
     """Interpolate sampled targets using all visible observations on the original timeline."""
     repaired = batch.copy()
+    filled = np.zeros_like(missing)
     for i in np.flatnonzero(missing.any(axis=(1, 2))):
         views, steps = np.nonzero(missing[i])
         targets = slots[i, views, steps]
-        frames = raw_frames[i]
-        tracks = track_ids[i]
         poses = sequences[i].reshape(-1, 75)
-        for track in np.unique(tracks[targets]):
-            same_track = (tracks == track) & (frames >= 0)
-            before = np.flatnonzero(same_track & (frames < starts[i]))
-            after = np.flatnonzero(same_track & (frames >= starts[i] + widths[i]))
-            before = before[np.any(poses[before], axis=1)]
-            after = after[np.any(poses[after], axis=1)]
-            selected = tracks[targets] == track
-            destination = (i, views[selected], steps[selected])
-            if before.size and after.size:
-                left = before[frames[before].argmax()]
-                right = after[frames[after].argmin()]
-                weights = (frames[targets[selected]] - frames[left]) / (frames[right] - frames[left])
-                repaired[destination] = poses[left] + weights[:, None] * (poses[right] - poses[left])
-            elif before.size:
-                repaired[destination] = poses[before[frames[before].argmax()]]
-            elif after.size:
-                repaired[destination] = poses[after[frames[after].argmin()]]
+        repaired[i, views, steps], filled[i, views, steps] = interpolate_targets(
+            poses, raw_frames[i], track_ids[i], targets, starts[i], widths[i])
+    return repaired, filled
+
+
+def sampled_interpolated_views(batch, frames, tracks, missing, starts, widths):
+    """Use only the visible tokens within each individual test view."""
+    repaired = batch.copy()
+    for i, view in zip(*np.nonzero(missing.any(axis=2))):
+        targets = np.flatnonzero(missing[i, view])
+        repaired[i, view, targets], _ = interpolate_targets(batch[i, view], frames[i, view], tracks[i, view],
+                                                            targets, starts[i], widths[i])
     return repaired
 
 
@@ -106,13 +126,24 @@ def prepare_scan(mamba, tokens):
 
 
 def masked_scan(mamba, inputs, missing, elapsed, decay):
-    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
-
     current, delta, write, read, gate = inputs
     missing = missing[:, None, :]
     gap_delta = decay * elapsed[:, None, :] * F.softplus(mamba.dt_proj.bias.float())[None, :, None]
     delta = torch.where(missing, gap_delta, delta)
     write = write.masked_fill(missing, 0)
+    return run_scan(mamba, current, delta, write, read, gate)
+
+
+def gated_write_scan(mamba, inputs, filled, strength):
+    """Scale the input write at interpolated tokens, preserving the transition and readout."""
+    current, delta, write, read, gate = inputs
+    write = torch.where(filled[:, None, :], strength * write, write)
+    return run_scan(mamba, current, delta, write, read, gate)
+
+
+def run_scan(mamba, current, delta, write, read, gate):
+    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
     output = selective_scan_fn(current.contiguous(), delta.contiguous(), -mamba.A_log.float().exp(),
                                write.contiguous(), read.contiguous(), D=mamba.D.float(), z=gate.contiguous(),
                                delta_softplus=False)

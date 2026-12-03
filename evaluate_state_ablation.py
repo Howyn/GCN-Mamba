@@ -20,14 +20,17 @@ from evaluate_frame_occlusion import (N_TEST, SEG, VIEWS, apply_windows, input_v
 from frame_occlusion_report import FRAME_COUNTS, write_csv
 from main_Mamba import load_model_weights
 from prepare_ntu60_cs import load_sgn_preprocessing
-from state_ablation import cadence_and_elapsed, interpolated_views, masked_scan, prepare_scan, repaired_velocity
+from state_ablation import (cadence_and_elapsed, gated_write_scan, interpolated_views, masked_scan, prepare_scan,
+                            repaired_velocity, sampled_interpolated_views)
 
 
 PROFILES = {
     'original': ('A', 'A_freeze', 'A_state', 'A_velocity', 'A_state_velocity'),
     'freeze-motion': ('A', 'A_freeze', 'A_velocity', 'A_freeze_velocity'),
     'interpolation': ('A', 'A_interpolation', 'A_freeze_velocity'),
+    'interpolation-gate': ('A', 'A_interpolation_sampled', 'A_interpolation', 'A_interpolation_gated'),
 }
+INTERPOLATION_WRITE_STRENGTH = 0.5
 
 
 def load_reference_predictions(path, names, labels, conditions):
@@ -124,21 +127,14 @@ def joint_major(values):
     return clips.repeat(1, 25)
 
 
-def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay, verify_clean=False,
-                interpolated=None):
-    clips = torch.from_numpy(batch.reshape(-1, SEG, 75)).cuda()
-    encoded = model.encode_tokens(clips)
-    native = views_to_logits(model, encoded)
-    if not missing.any() and not verify_clean:
-        return dict.fromkeys(methods, native), 0.
-
+def score_motion_interventions(model, clips, encoded, batch, frame_ids, tracks, missing, starts, methods, decay):
     cadence, elapsed = cadence_and_elapsed(frame_ids, missing, starts)
     mask_gpu, elapsed_gpu = joint_major(missing), joint_major(elapsed)
     repaired = repaired_velocity(batch, frame_ids, tracks, missing, cadence)
     repaired_gpu = torch.from_numpy(repaired.reshape(-1, SEG, 75)).cuda()
     speed_encoded = model.encode_tokens(clips, velocity=repaired_gpu)
     speed_prepared = prepare_scan(model.mamba, speed_encoded[0])
-    scores = {'A': native}
+    scores = {}
     if 'A_freeze' in methods:
         prepared = prepare_scan(model.mamba, encoded[0])
         scores['A_freeze'] = intervention_logits(model, encoded, prepared, mask_gpu, elapsed_gpu, 0.)
@@ -150,9 +146,38 @@ def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay
         scores['A_state'] = intervention_logits(model, encoded, prepared, mask_gpu, elapsed_gpu, decay)
         scores['A_state_velocity'] = intervention_logits(model, speed_encoded, speed_prepared,
                                                          mask_gpu, elapsed_gpu, decay)
+    return scores
+
+
+def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay, verify_clean=False,
+                interpolated=None, sampled=None, verify_gate=False):
+    clips = torch.from_numpy(batch.reshape(-1, SEG, 75)).cuda()
+    encoded = model.encode_tokens(clips)
+    native = views_to_logits(model, encoded)
+    if not missing.any() and not verify_clean:
+        return dict.fromkeys(methods, native), 0.
+
+    scores = {'A': native}
+    if 'A_freeze' in methods or 'A_freeze_velocity' in methods:
+        scores.update(score_motion_interventions(model, clips, encoded, batch, frame_ids, tracks, missing, starts,
+                                                 methods, decay))
     if interpolated is not None:
-        repaired_clips = torch.from_numpy(interpolated.reshape(-1, SEG, 75)).cuda()
-        scores['A_interpolation'] = views_to_logits(model, model.encode_tokens(repaired_clips))
+        repaired, filled = interpolated
+        repaired_clips = torch.from_numpy(repaired.reshape(-1, SEG, 75)).cuda()
+        interpolated_encoded = model.encode_tokens(repaired_clips)
+        scores['A_interpolation'] = views_to_logits(model, interpolated_encoded)
+        if sampled is not None:
+            sampled_clips = torch.from_numpy(sampled.reshape(-1, SEG, 75)).cuda()
+            scores['A_interpolation_sampled'] = views_to_logits(model, model.encode_tokens(sampled_clips))
+            tokens, temporal = interpolated_encoded
+            prepared = prepare_scan(model.mamba, tokens)
+            filled_gpu = joint_major(filled)
+            if verify_gate:
+                unit_output = gated_write_scan(model.mamba, prepared, filled_gpu, 1.)
+                torch.testing.assert_close(model.classify_tokens(unit_output, temporal), scores['A_interpolation'],
+                                           atol=3e-4, rtol=3e-4)
+            output = gated_write_scan(model.mamba, prepared, filled_gpu, INTERPOLATION_WRITE_STRENGTH)
+            scores['A_interpolation_gated'] = model.classify_tokens(output, temporal)
     if verify_clean:
         differences = []
         for logits in scores.values():
@@ -170,18 +195,25 @@ def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, me
     predictions = {method: np.empty(len(x), dtype=np.int16) for method in methods}
     clean = not np.any(widths)
     max_difference = 0.
+    gate_verified = False
     tick = perf_counter()
     for i in range(0, len(x), batch_size):
         take = slice(i, i + batch_size)
         batch = input_views(x[take], slots[take], missing[take])
         verify_clean = clean and i == 0
         interpolated = None
+        sampled = None
         if timeline is not None and (missing[take].any() or verify_clean):
             raw_frames, raw_tracks = timeline
             interpolated = interpolated_views(batch, x[take], slots[take], missing[take], raw_frames[take],
                                               raw_tracks[take], starts[take], widths[take])
+            if 'A_interpolation_sampled' in methods:
+                sampled = sampled_interpolated_views(batch, times[take], tracks[take], missing[take], starts[take],
+                                                     widths[take])
         scores, difference = score_batch(model, batch, times[take], tracks[take], missing[take], starts[take],
-                                         methods, decay, verify_clean=verify_clean, interpolated=interpolated)
+                                         methods, decay, verify_clean=verify_clean, interpolated=interpolated,
+                                         sampled=sampled, verify_gate=sampled is not None and not gate_verified)
+        gate_verified |= sampled is not None
         max_difference = max(max_difference, difference)
         logits = torch.stack([scores[method].reshape(len(batch), VIEWS, 60).mean(dim=1) for method in methods])
         if not torch.isfinite(logits).all():
@@ -220,11 +252,15 @@ def export_results(out, rows, identities, args, n, clean_difference):
                    decay_per_raw_frame=args.decay_per_raw_frame if args.profile == 'original' else 0.,
                    clean_max_abs_logit_diff_first_batch=clean_difference, clean_top1_shared=True,
                    baseline_prediction_parity_all_conditions=True, precision='fp32, TF32 disabled', table=table)
-    if args.profile == 'interpolation':
+    if 'A_interpolation' in PROFILES[args.profile]:
         summary['interpolation'] = ('Offline linear interpolation of SGN-preprocessed coordinates on original frame '
                                     'timestamps, using nearest visible poses with the same original Kinect track ID '
                                     'before and after the mask. One anchor is copied; zero anchors stay zero. '
                                     'The audited clean-derived track map and sampling indices are shared.')
+    if args.profile == 'interpolation-gate':
+        summary['sampled_interpolation'] = 'Anchors restricted to visible tokens of the same track within each view.'
+        summary['interpolation_write_strength'] = INTERPOLATION_WRITE_STRENGTH
+        summary['gated_update'] = 'Only B is scaled at successfully filled tokens; the transition and readout are unchanged.'
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
 
 
@@ -234,8 +270,9 @@ def evaluate(args):
     x, y = load_ntu60_cs_npz(args.data_path, splits=('test',))
     names, labels, sampling, windows, reference, identities = load_protocol(args, test_names(args.data_path, y), y)
     x = x[:len(names)]
+    methods = PROFILES[args.profile]
     tracks, timeline = rebuild_view_tracks(x, names, sampling, args.raw_dir,
-                                           include_timeline=args.profile == 'interpolation')
+                                           include_timeline='A_interpolation' in methods)
     np.savez_compressed(args.output / 'sampled_tracks.npz', sample_ids=names, track_ids=tracks, **identities)
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -243,7 +280,6 @@ def evaluate(args):
     model = GCN_Mamba(60, 'NTU', SEG, SimpleNamespace(train=0, batch_size=args.batch_size)).cuda().eval()
     load_model_weights(model, args.checkpoint)
     rows = []
-    methods = PROFILES[args.profile]
     with (args.output / 'predictions.csv').open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(('method', 'sample_id', 'label', 'seed', 'frames', 'prediction', 'correct'))

@@ -169,3 +169,9 @@ MODE=explore
 ```
 
 日志出现 `ABLATION_OK samples=16487 conditions=6 methods=3` 且结果齐全后，脚本请求关机。`results/comparison.md` 给出六档和分段均值，`results/metrics.csv` 中的 `gain_vs_interpolation_pp` 为相对插值的百分点差值。
+
+## 插值信息范围与状态写入消融
+
+将上面命令的最后一个模式参数换成 `interpolation-gate`。该模式对比原版 `A`、只用单个视角的可见采样帧补缺口 `A_interpolation_sampled`、原始时间轴插值 `A_interpolation` 和插值加状态写入门控 `A_interpolation_gated`。后两组共用完全相同的补齐坐标和编码特征。门控仅在成功补齐的 token 上将 Mamba 的输入写入系数 B 乘以 `0.5`。状态转移、读出和速度计算走原规则，缺少两端观测而继续置零的位置也走原规则。每档首个实际推理批次以系数 `1.0` 核对显式扫描与原生 Mamba 的输出。
+
+建议将目录前缀和记录文件分别设为 `gcn-mamba-interpolation-gate.XXXXXX` 和 `gcn-mamba-interpolation-gate-last-run.txt`，方便区分两次运行。全量成功标志是 `ABLATION_OK samples=16487 conditions=6 methods=4`。`gain_vs_interpolation_pp` 用于查看门控和采样帧插值相对原始时间轴插值的逐档差值。

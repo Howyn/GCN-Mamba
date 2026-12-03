@@ -14,7 +14,8 @@ import torch
 from evaluate_state_ablation import PROFILES, export_results, joint_major, score_batch
 from evaluate_frame_occlusion import input_views
 from frame_occlusion_report import FRAME_COUNTS
-from state_ablation import ScanInputs, cadence_and_elapsed, interpolated_views, masked_scan, repaired_velocity
+from state_ablation import (ScanInputs, cadence_and_elapsed, gated_write_scan, interpolated_views, masked_scan,
+                            repaired_velocity, sampled_interpolated_views)
 
 
 class StateAblationTest(unittest.TestCase):
@@ -26,14 +27,33 @@ class StateAblationTest(unittest.TestCase):
         slots = np.array([[[4, 2, 3, 5, 8, -1], [2, 4, 5, 3, 8, -1]]])
         missing = (slots >= 2) & (slots <= 5)
         views = input_views(x, slots, missing)
-        repaired = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
+        repaired, filled = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
         np.testing.assert_array_equal(repaired[..., 0], [[[14, 8, 80, 0, 28, 0], [8, 14, 0, 80, 28, 0]]])
+        np.testing.assert_array_equal(filled, [[[1, 1, 1, 0, 0, 0], [1, 1, 0, 1, 0, 0]]])
         x.reshape(-1, 75)[2:6] = -1234
-        changed = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
+        changed, _ = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
         np.testing.assert_array_equal(changed, repaired)
         np.testing.assert_array_equal(
-            interpolated_views(views, x, slots, np.zeros_like(missing), frames, tracks, np.array([0]), np.array([0])),
+            interpolated_views(views, x, slots, np.zeros_like(missing), frames, tracks, np.array([0]), np.array([0]))[0],
             views)
+
+    def test_sampled_interpolation_cannot_share_anchors_between_views(self):
+        frames = np.array([[[0, 4, -1], [-1, 4, 8], [0, 4, 8]]])
+        tracks = np.where(frames >= 0, 0, -1)
+        poses = np.array([[[10, 0, 0], [0, 0, 30], [10, 0, 30]]], dtype=np.float32)[..., None]
+        actual = sampled_interpolated_views(poses, frames, tracks, frames == 4, np.array([2]), np.array([4]))
+        np.testing.assert_array_equal(actual[..., 0], [[[10, 10, 0], [0, 30, 30], [10, 20, 30]]])
+
+    def test_gate_changes_only_state_write_at_filled_tokens(self):
+        inputs = ScanInputs(*(torch.arange(1, 5, dtype=torch.float32).reshape(1, 1, 4) * k for k in range(1, 6)))
+        filled = torch.tensor([[False, True, False, True]])
+        with patch('state_ablation.run_scan') as scan:
+            gated_write_scan(None, inputs, filled, 0.5)
+        _, current, delta, write, read, gate = scan.call_args.args
+        for actual, original in ((current, inputs.current), (delta, inputs.delta), (read, inputs.read),
+                                 (gate, inputs.gate)):
+            self.assertIs(actual, original)
+        torch.testing.assert_close(write.flatten(), torch.tensor([3., 3., 9., 6.]))
 
     def test_freeze_motion_combines_repaired_tokens_with_zero_decay(self):
         model = SimpleNamespace(mamba=None)
