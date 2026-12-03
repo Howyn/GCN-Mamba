@@ -20,12 +20,13 @@ from evaluate_frame_occlusion import (N_TEST, SEG, VIEWS, apply_windows, input_v
 from frame_occlusion_report import FRAME_COUNTS, write_csv
 from main_Mamba import load_model_weights
 from prepare_ntu60_cs import load_sgn_preprocessing
-from state_ablation import cadence_and_elapsed, masked_scan, prepare_scan, repaired_velocity
+from state_ablation import cadence_and_elapsed, interpolated_views, masked_scan, prepare_scan, repaired_velocity
 
 
 PROFILES = {
     'original': ('A', 'A_freeze', 'A_state', 'A_velocity', 'A_state_velocity'),
     'freeze-motion': ('A', 'A_freeze', 'A_velocity', 'A_freeze_velocity'),
+    'interpolation': ('A', 'A_interpolation', 'A_freeze_velocity'),
 }
 
 
@@ -81,10 +82,15 @@ def load_protocol(args, names, labels):
     return names, labels, selected, by_condition, predictions, identities
 
 
-def rebuild_view_tracks(x, names, sampling, raw_dir):
+def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
     slots = sampling['person_slots']
     raw_views = sampling['view_raw_frames']
     tracks = np.full(slots.shape, -1, dtype=np.int16)
+    timeline = None
+    if include_timeline:
+        raw_frames = np.full((len(x), 2 * x.shape[1]), -1, dtype=np.int16)
+        raw_tracks = np.full_like(raw_frames, -1)
+        timeline = raw_frames, raw_tracks
     with TemporaryDirectory(prefix='gcn-mamba-tracks-') as tmp, load_sgn_preprocessing(Path(tmp)) as preprocessing:
         for i, name in enumerate(names):
             _, frames, ids = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing, capture_tracks=True)
@@ -94,9 +100,12 @@ def rebuild_view_tracks(x, names, sampling, raw_dir):
                     or not np.array_equal(raw_views[i, valid], frames.reshape(-1)[sampled])):
                 raise ValueError(f'{name}: track mapping differs from the saved native views')
             tracks[i, valid] = ids.reshape(-1)[sampled]
+            if include_timeline:
+                raw_frames[i, :frames.size] = frames.ravel()
+                raw_tracks[i, :ids.size] = ids.ravel()
             if (i + 1) % 1000 == 0 or i + 1 == len(names):
                 print(f'RAW_TRACK_MAP {i + 1}/{len(names)}', flush=True)
-    return tracks
+    return tracks, timeline
 
 
 def views_to_logits(model, encoded):
@@ -115,7 +124,8 @@ def joint_major(values):
     return clips.repeat(1, 25)
 
 
-def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay, verify_clean=False):
+def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay, verify_clean=False,
+                interpolated=None):
     clips = torch.from_numpy(batch.reshape(-1, SEG, 75)).cuda()
     encoded = model.encode_tokens(clips)
     native = views_to_logits(model, encoded)
@@ -127,10 +137,12 @@ def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay
     repaired = repaired_velocity(batch, frame_ids, tracks, missing, cadence)
     repaired_gpu = torch.from_numpy(repaired.reshape(-1, SEG, 75)).cuda()
     speed_encoded = model.encode_tokens(clips, velocity=repaired_gpu)
-    prepared = prepare_scan(model.mamba, encoded[0])
     speed_prepared = prepare_scan(model.mamba, speed_encoded[0])
-    scores = {'A': native, 'A_freeze': intervention_logits(model, encoded, prepared, mask_gpu, elapsed_gpu, 0.),
-              'A_velocity': views_to_logits(model, speed_encoded)}
+    scores = {'A': native}
+    if 'A_freeze' in methods:
+        prepared = prepare_scan(model.mamba, encoded[0])
+        scores['A_freeze'] = intervention_logits(model, encoded, prepared, mask_gpu, elapsed_gpu, 0.)
+        scores['A_velocity'] = views_to_logits(model, speed_encoded)
     if 'A_freeze_velocity' in methods:
         scores['A_freeze_velocity'] = intervention_logits(model, speed_encoded, speed_prepared,
                                                           mask_gpu, elapsed_gpu, 0.)
@@ -138,6 +150,9 @@ def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay
         scores['A_state'] = intervention_logits(model, encoded, prepared, mask_gpu, elapsed_gpu, decay)
         scores['A_state_velocity'] = intervention_logits(model, speed_encoded, speed_prepared,
                                                          mask_gpu, elapsed_gpu, decay)
+    if interpolated is not None:
+        repaired_clips = torch.from_numpy(interpolated.reshape(-1, SEG, 75)).cuda()
+        scores['A_interpolation'] = views_to_logits(model, model.encode_tokens(repaired_clips))
     if verify_clean:
         differences = []
         for logits in scores.values():
@@ -148,7 +163,7 @@ def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay
 
 
 @torch.inference_mode()
-def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, methods, decay):
+def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, methods, decay, timeline=None):
     slots = sampling['person_slots']
     times = sampling['view_raw_frames']
     missing = apply_windows(times, starts, widths)
@@ -159,8 +174,14 @@ def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, me
     for i in range(0, len(x), batch_size):
         take = slice(i, i + batch_size)
         batch = input_views(x[take], slots[take], missing[take])
+        verify_clean = clean and i == 0
+        interpolated = None
+        if timeline is not None and (missing[take].any() or verify_clean):
+            raw_frames, raw_tracks = timeline
+            interpolated = interpolated_views(batch, x[take], slots[take], missing[take], raw_frames[take],
+                                              raw_tracks[take], starts[take], widths[take])
         scores, difference = score_batch(model, batch, times[take], tracks[take], missing[take], starts[take],
-                                         methods, decay, verify_clean=clean and i == 0)
+                                         methods, decay, verify_clean=verify_clean, interpolated=interpolated)
         max_difference = max(max_difference, difference)
         logits = torch.stack([scores[method].reshape(len(batch), VIEWS, 60).mean(dim=1) for method in methods])
         if not torch.isfinite(logits).all():
@@ -199,6 +220,11 @@ def export_results(out, rows, identities, args, n, clean_difference):
                    decay_per_raw_frame=args.decay_per_raw_frame if args.profile == 'original' else 0.,
                    clean_max_abs_logit_diff_first_batch=clean_difference, clean_top1_shared=True,
                    baseline_prediction_parity_all_conditions=True, precision='fp32, TF32 disabled', table=table)
+    if args.profile == 'interpolation':
+        summary['interpolation'] = ('Offline linear interpolation of SGN-preprocessed coordinates on original frame '
+                                    'timestamps, using nearest visible poses with the same original Kinect track ID '
+                                    'before and after the mask. One anchor is copied; zero anchors stay zero. '
+                                    'The audited clean-derived track map and sampling indices are shared.')
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
 
 
@@ -208,7 +234,8 @@ def evaluate(args):
     x, y = load_ntu60_cs_npz(args.data_path, splits=('test',))
     names, labels, sampling, windows, reference, identities = load_protocol(args, test_names(args.data_path, y), y)
     x = x[:len(names)]
-    tracks = rebuild_view_tracks(x, names, sampling, args.raw_dir)
+    tracks, timeline = rebuild_view_tracks(x, names, sampling, args.raw_dir,
+                                           include_timeline=args.profile == 'interpolation')
     np.savez_compressed(args.output / 'sampled_tracks.npz', sample_ids=names, track_ids=tracks, **identities)
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -223,7 +250,8 @@ def evaluate(args):
         for (seed, frames), (starts, widths) in windows.items():
             print(f'CONDITION_START seed={seed} frames={frames} samples={len(names)}', flush=True)
             predictions, clean_difference, seconds = predict_condition(
-                model, x, sampling, tracks, starts, widths, args.batch_size, methods, args.decay_per_raw_frame)
+                model, x, sampling, tracks, starts, widths, args.batch_size, methods, args.decay_per_raw_frame,
+                timeline=timeline)
             different = np.flatnonzero(predictions['A'] != reference[seed, frames])
             if different.size:
                 raise RuntimeError(f'A differs from the saved baseline at {different.size} predictions '
@@ -235,10 +263,11 @@ def evaluate(args):
                 print(f'CLEAN_PARITY_OK top1={reference_clean:.3f} max_abs_logit_diff={parity_error:.6g}', flush=True)
             for method, pred in predictions.items():
                 score = scores[method]
+                controls = {f'gain_vs_{name}_pp': score-scores[f'A_{name}']
+                            for name in ('freeze', 'velocity', 'interpolation') if f'A_{name}' in scores}
                 rows.append(dict(method=method, seed=seed, frames=frames, samples=len(names), top1=score,
                                  drop_pp=reference_clean-score, gain_vs_a_pp=score-scores['A'],
-                                 gain_vs_freeze_pp=score-scores['A_freeze'],
-                                 gain_vs_velocity_pp=score-scores['A_velocity'], condition_seconds=seconds))
+                                 **controls, condition_seconds=seconds))
                 writer.writerows((method, name, y, seed, frames, p, int(y == p))
                                  for name, y, p in zip(names, labels, pred))
                 print(f'ABLATION seed={seed} method={method} frames={frames} top1={score:.3f} '

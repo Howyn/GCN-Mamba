@@ -12,11 +12,29 @@ import numpy as np
 import torch
 
 from evaluate_state_ablation import PROFILES, export_results, joint_major, score_batch
+from evaluate_frame_occlusion import input_views
 from frame_occlusion_report import FRAME_COUNTS
-from state_ablation import ScanInputs, cadence_and_elapsed, masked_scan, repaired_velocity
+from state_ablation import ScanInputs, cadence_and_elapsed, interpolated_views, masked_scan, repaired_velocity
 
 
 class StateAblationTest(unittest.TestCase):
+    def test_interpolation_uses_unsampled_same_track_anchors_and_ignores_hidden_poses(self):
+        frames = np.array([[0, -1, 2, 2, 5, 5, 8, 8, 11, -1, -1, -1]])
+        tracks = np.array([[0, -1, 0, 1, 0, 2, 0, 1, 0, -1, -1, -1]])
+        poses = np.array([4, 0, 900, 900, 900, 900, 20, 80, 28, 0, 0, 0], dtype=np.float32)
+        x = np.repeat(poses, 75).reshape(1, 6, 150)
+        slots = np.array([[[4, 2, 3, 5, 8, -1], [2, 4, 5, 3, 8, -1]]])
+        missing = (slots >= 2) & (slots <= 5)
+        views = input_views(x, slots, missing)
+        repaired = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
+        np.testing.assert_array_equal(repaired[..., 0], [[[14, 8, 80, 0, 28, 0], [8, 14, 0, 80, 28, 0]]])
+        x.reshape(-1, 75)[2:6] = -1234
+        changed = interpolated_views(views, x, slots, missing, frames, tracks, np.array([2]), np.array([6]))
+        np.testing.assert_array_equal(changed, repaired)
+        np.testing.assert_array_equal(
+            interpolated_views(views, x, slots, np.zeros_like(missing), frames, tracks, np.array([0]), np.array([0])),
+            views)
+
     def test_freeze_motion_combines_repaired_tokens_with_zero_decay(self):
         model = SimpleNamespace(mamba=None)
         batch = np.zeros((1, 5, 20, 75), dtype=np.float32)

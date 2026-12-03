@@ -1,10 +1,39 @@
-"""Inference-only changes to the GCN-Mamba velocity and Mamba-1 recurrence."""
+"""Inference-only input repair and changes to the GCN-Mamba Mamba-1 recurrence."""
 
 from typing import NamedTuple
 
 import numpy as np
 import torch
 from torch.nn import functional as F
+
+
+def interpolated_views(batch, sequences, slots, missing, raw_frames, track_ids, starts, widths):
+    """Interpolate sampled targets using all visible observations on the original timeline."""
+    repaired = batch.copy()
+    for i in np.flatnonzero(missing.any(axis=(1, 2))):
+        views, steps = np.nonzero(missing[i])
+        targets = slots[i, views, steps]
+        frames = raw_frames[i]
+        tracks = track_ids[i]
+        poses = sequences[i].reshape(-1, 75)
+        for track in np.unique(tracks[targets]):
+            same_track = (tracks == track) & (frames >= 0)
+            before = np.flatnonzero(same_track & (frames < starts[i]))
+            after = np.flatnonzero(same_track & (frames >= starts[i] + widths[i]))
+            before = before[np.any(poses[before], axis=1)]
+            after = after[np.any(poses[after], axis=1)]
+            selected = tracks[targets] == track
+            destination = (i, views[selected], steps[selected])
+            if before.size and after.size:
+                left = before[frames[before].argmax()]
+                right = after[frames[after].argmin()]
+                weights = (frames[targets[selected]] - frames[left]) / (frames[right] - frames[left])
+                repaired[destination] = poses[left] + weights[:, None] * (poses[right] - poses[left])
+            elif before.size:
+                repaired[destination] = poses[before[frames[before].argmax()]]
+            elif after.size:
+                repaired[destination] = poses[after[frames[after].argmin()]]
+    return repaired
 
 
 def cadence_and_elapsed(frame_ids, missing, starts):

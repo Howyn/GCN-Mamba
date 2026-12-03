@@ -9,13 +9,14 @@ WEIGHT="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
 REFERENCE=${2:-"$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"}
 MODE=${3:-original}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-RUN=$(cd -- "${1:?Usage: bash run_state_ablation_autodl.sh RUN_DIRECTORY [BASELINE_DIRECTORY] [original|explore|confirm]}" && pwd)
+RUN=$(cd -- "${1:?Usage: bash run_state_ablation_autodl.sh RUN_DIRECTORY [BASELINE_DIRECTORY] [original|explore|confirm|interpolation]}" && pwd)
 LOG="$RUN/run.log"
 
 case "$MODE" in
   original) PROFILE=original; METHODS=5; SEEDS=(2026) ;;
   explore) PROFILE=freeze-motion; METHODS=4; SEEDS=(2026) ;;
   confirm) PROFILE=freeze-motion; METHODS=4; SEEDS=(2027 2028) ;;
+  interpolation) PROFILE=interpolation; METHODS=3; SEEDS=(2026) ;;
   *) echo "Unknown mode: $MODE" >&2; exit 2 ;;
 esac
 CONDITIONS=$((1 + 5 * ${#SEEDS[@]}))

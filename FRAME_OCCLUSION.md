@@ -148,3 +148,24 @@ MODE=explore
 ```
 
 结果在 `results/comparison.md`、`comparison.csv`、`metrics.csv` 和 `summary.json`。汇总表包括 10–20 帧、30–50 帧两段均值。`metrics.csv` 记录每档相对原版、仅冻结和仅速度修正的百分点差值。
+
+## 同轨迹插值对照
+
+`interpolation` 模式在 seed 2026 上配对比较原版 `A`、插值后原版推理 `A_interpolation` 和冻结加速度修正 `A_freeze_velocity`。对同一 Kinect 轨迹，按原始采集帧号取遮挡两端最近的可见姿态，采用线性插值。只有一端可见时复制该端，双端均无可见姿态时继续置零。端点可来自五视角没有采到的原始帧。填充值按已保存的索引送入模型，位置、速度分支和 Mamba 都走原版推理。三组共享原权重、SGN 预处理和干净序列重建的采样及轨迹映射。插值适用于离线评测，可利用缺口后的观测。
+
+```bash
+(
+  set -e
+  BASE=/root/autodl-tmp
+  cd "$BASE/GCN-Mamba"
+  git pull --ff-only https://github.com/Howyn/GCN-Mamba.git main
+  RUN=$(mktemp -d "$BASE/gcn-mamba-interpolation.XXXXXX")
+  printf '%s\n' "$RUN" > "$BASE/gcn-mamba-interpolation-last-run.txt"
+  nohup bash run_state_ablation_autodl.sh "$RUN" \
+    "$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026" interpolation \
+    > "$RUN/launcher.log" 2>&1 < /dev/null &
+  echo "后台 PID $!，结果目录 $RUN"
+)
+```
+
+日志出现 `ABLATION_OK samples=16487 conditions=6 methods=3` 且结果齐全后，脚本请求关机。`results/comparison.md` 给出六档和分段均值，`results/metrics.csv` 中的 `gain_vs_interpolation_pp` 为相对插值的百分点差值。
