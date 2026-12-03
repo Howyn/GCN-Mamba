@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import runpy
+import shutil
 import tempfile
 import zipfile
 
@@ -103,6 +104,12 @@ def prepare(raw_dir, output, train_only=False):
         raise FileNotFoundError(f'{raw_dir}: missing {len(missing)} required raw skeleton files, e.g. {missing[:3]}')
     print(f'PREPARE raw={raw_dir} train={len(train)} test={len(test)} output={output}', flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
+    coordinate_bytes = (len(train) + len(test)) * 300 * 150 * np.dtype('<f4').itemsize
+    required_bytes = coordinate_bytes + 64 * 1024**2  # NPZ metadata and SGN preprocessing logs
+    free_bytes = shutil.disk_usage(output.parent).free
+    if free_bytes < required_bytes:
+        raise OSError(f'Insufficient free space in {output.parent}: need {required_bytes / 1024**3:.2f} GiB, '
+                      f'have {free_bytes / 1024**3:.2f} GiB')
     with tempfile.TemporaryDirectory(prefix='.ntu60-build-', dir=output.parent) as temp:
         scratch = Path(temp)
         archive_path = scratch / 'dataset.npz'

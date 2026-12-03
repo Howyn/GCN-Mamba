@@ -49,14 +49,18 @@ audit_normalization() {
 
 train_subject_split() {
     if [[ ! -e "$TRAIN" ]]; then
+        echo "TRAIN_DATA_PREPARE_START $(date -Is) output=$TRAIN"
         "$PY" -u prepare_ntu60_cs.py --train-only --raw-dir "$RAW" --output "$TRAIN"
+    else
+        echo "TRAIN_DATA_REUSE $(date -Is) file=$TRAIN"
     fi
     local seed train_dir
     for seed in "$@"; do
         train_dir="$RUN/train-$seed"
         mkdir "$train_dir"
+        echo "SUBJECT_TRAIN_START $(date -Is) seed=$seed output=$train_dir"
         "$PY" -u main_Mamba.py --train 1 --case 0 --seg 20 --subject-validation --batch-size 64 --max-epochs 160 \
-            --workers 4 --lr 0.001 --weight-decay 0.0001 --seed "$seed" --network "$(basename "$RUN")-$seed" \
+            --workers 4 --lr 0.001 --weight-decay 0.0001 --seed "$seed" --output-dir "$train_dir" \
             --data-path "$TRAIN" --checkpoint "$train_dir/best.pth" |& tee "$train_dir/train.log"
         grep -Eq "^SUBJECT_TRAIN_OK seed=$seed epochs=160 best_epoch=[1-9][0-9]*$" "$train_dir/train.log"
         [[ -s "$train_dir/best.pth" && -s "$train_dir/subject_split.npz" ]]

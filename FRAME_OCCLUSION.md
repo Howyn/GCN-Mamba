@@ -193,7 +193,8 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
   BASE=/root/autodl-tmp
   cd "$BASE/GCN-Mamba"
   git pull --ff-only https://github.com/Howyn/GCN-Mamba.git main
-  RUN=$(mktemp -d "$BASE/gcn-mamba-${MODE}.XXXXXX")
+  mkdir -p "$BASE/GCN-Mamba/results/NTU"
+  RUN=$(mktemp -d "$BASE/GCN-Mamba/results/NTU/gcn-mamba-${MODE}.XXXXXX")
   printf '%s\n' "$RUN" > "$BASE/gcn-mamba-${MODE}-last-run.txt"
   nohup bash run_formal_ntu60_autodl.sh "$RUN" "$MODE" > "$RUN/launcher.log" 2>&1 < /dev/null &
   echo "后台 PID $!，结果目录 $RUN"
@@ -201,3 +202,5 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
 ```
 
 全量和统计成功后打印 `FORMAL_NTU60_OK` 并请求关机。需要保持实例运行时，在 `nohup` 前加 `AUTO_SHUTDOWN=0`。正式统计查看 `statistics/paired_summary.json` 和 `statistics/paired_by_condition.csv`。主指标是门控相对同输入插值的 30–50 帧 Top-1 平均差。置信区间以测试被试为重采样单位，条件是本次使用的训练权重及窗口集合。训练种子与遮挡种子的离散程度另行报告。
+
+首次运行需从原始骨架生成约 6.72 GiB 的训练缓存 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，后续实验直接复用。出现 `PREPARE train` 时，进度在 `run.log`，训练子目录会在数据准备完成后创建。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。

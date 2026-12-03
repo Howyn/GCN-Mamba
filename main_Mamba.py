@@ -35,6 +35,7 @@ parser.set_defaults(
     )
 parser.add_argument('--data-path', help='SGN H5 or CTR-GCN NTU60 X-Sub NPZ')
 parser.add_argument('--checkpoint', help='Path for the best checkpoint (or weights to test)')
+parser.add_argument('--output-dir', help='Directory for training logs and evaluation output')
 parser.add_argument('--test-batch-size', type=int, default=32, help='Source clips per five-view test batch')
 parser.add_argument('--seed', type=int, default=1337)
 parser.add_argument('--subject-validation', action='store_true', help='Train on the named NPZ with held-out subjects; do not load test data')
@@ -49,7 +50,7 @@ def main(args):
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    save_path = os.path.join(make_dir(args.dataset), args.network)
+    save_path = args.output_dir or os.path.join(make_dir(args.dataset), args.network)
     os.makedirs(save_path, exist_ok=True)
     checkpoint = args.checkpoint or osp.join(save_path, '%s_best.pth' % args.case)
     lable_path = osp.join(save_path, '%s_lable.txt' % args.case)
