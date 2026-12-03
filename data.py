@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-from torch.utils.data import Dataset, DataLoader
+from hashlib import sha256
+from torch.utils.data import Dataset, DataLoader, Subset
 import torch
 import numpy as np
 import os.path as osp
@@ -13,13 +14,23 @@ NTU60_VAL_SUBJECTS = (9, 18, 34, 38)
 NTU60_STATS = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
 
 
-def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names=False):
+def train_split_sha256(x, y):
+    """Fingerprint the filtered training arrays without reading the test split."""
+    digest = sha256(np.asarray(x.shape, dtype='<i8').tobytes())
+    for start in range(0, len(x), 64):
+        block = np.ascontiguousarray(x[start:start + 64], dtype='<f4')
+        digest.update(memoryview(block).cast('B'))
+    digest.update(np.asarray(y, dtype='<i8').tobytes())
+    return digest.hexdigest()
+
+
+def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names=False, train_id_manifest=None):
     """Read SGN-compatible CTR-GCN coordinates in their original order."""
     subjects = np.loadtxt(NTU60_STATS / 'performer.txt', dtype=int)
     labels = np.loadtxt(NTU60_STATS / 'label.txt', dtype=int) - 1
     missing_ids = (NTU60_STATS / 'samples_with_missing_skeletons.txt').read_text().split()
-    missing_subjects = np.array([int(name[9:12]) for name in missing_ids])
-    missing_labels = np.array([int(name[-3:]) - 1 for name in missing_ids])
+    missing_subjects = np.array([int(name[9:12]) for name in missing_ids], dtype=int)
+    missing_labels = np.array([int(name[-3:]) - 1 for name in missing_ids], dtype=int)
     train_subjects = NTU60_TRAIN_SUBJECTS
     test_subjects = sorted(set(subjects) - set(train_subjects))
 
@@ -36,7 +47,7 @@ def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names
             by_subject = np.concatenate([labels[subjects == subject] for subject in split_subjects])
             absent = missing_labels[np.isin(missing_subjects, split_subjects)]
             one_hot = archive[f'y_{split}']
-            if one_hot.shape == (len(in_file_order) + len(absent), 60):
+            if len(absent) and one_hot.shape == (len(in_file_order) + len(absent), 60):
                 full = np.concatenate((in_file_order, absent))
                 y, _ = validate_xsub_labels(one_hot, split, full, full)
                 order = None
@@ -72,6 +83,17 @@ def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names
                 if names is not None:
                     names = names[keep]
                 order = xsub_label_order(y, in_file_order, by_subject)
+            if split == 'train' and train_id_manifest is not None:
+                with np.load(train_id_manifest, allow_pickle=False) as id_manifest:
+                    verified_names = id_manifest['sample_ids']
+                    verified_hash = str(id_manifest['train_sha256'].item())
+                if verified_hash != train_split_sha256(x, y):
+                    raise ValueError('The verified training ID index belongs to a different coordinate or label export')
+                if names is not None and not np.array_equal(names, verified_names):
+                    raise ValueError('Verified training IDs disagree with the IDs stored in the source NPZ')
+                names = verified_names
+            if names is not None and (names.shape != y.shape or names.dtype.kind != 'U'):
+                raise ValueError(f'{split}: expected one Unicode sample ID per filtered label')
             ids = 'unavailable'
             if names is not None:
                 available = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
@@ -153,15 +175,16 @@ class NTUDataset(Dataset):
         return [self.x[index], int(self.y[index])]
 
 class NTUDataLoaders(object):
-    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None, subject_validation=False):
+    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None, subject_validation=False,
+                 train_id_manifest=None):
         self.dataset = dataset
         self.case = case
         self.aug = aug
         self.seg = seg
-        self.create_datasets(data_path, subject_validation)
-        self.train_set = NTUDataset(self.train_X, self.train_Y)
-        self.val_set = NTUDataset(self.val_X, self.val_Y)
+        self.create_datasets(data_path, subject_validation, train_id_manifest)
         if not subject_validation:
+            self.train_set = NTUDataset(self.train_X, self.train_Y)
+            self.val_set = NTUDataset(self.val_X, self.val_Y)
             self.test_set = NTUDataset(self.test_X, self.test_Y)
 
     def get_train_loader(self, batch_size, num_workers):
@@ -193,17 +216,21 @@ class NTUDataLoaders(object):
     def get_test_size(self):
         return len(self.test_Y)
 
-    def create_datasets(self, data_path=None, subject_validation=False):
+    def create_datasets(self, data_path=None, subject_validation=False, train_id_manifest=None):
         if subject_validation:
             if (self.dataset, self.case) != ('NTU', 0) or not data_path or not str(data_path).lower().endswith('.npz'):
                 raise ValueError('Subject validation requires the named NTU60 X-Sub NPZ and --case 0')
             self.metric = 'CS'
-            x, y, names = load_ntu60_cs_npz(data_path, splits=('train',), include_names=True)
+            x, y, names = load_ntu60_cs_npz(data_path, splits=('train',), include_names=True,
+                                           train_id_manifest=train_id_manifest)
             val = np.isin([int(name[9:12]) for name in names], NTU60_VAL_SUBJECTS)
             if len(set(y[val])) != 60 or len(set(y[~val])) != 60:
                 raise ValueError('The subject validation split must cover all 60 classes on each side')
-            self.train_X, self.train_Y, self.train_names = x[~val], y[~val], names[~val]
-            self.val_X, self.val_Y, self.val_names = x[val], y[val], names[val]
+            dataset = NTUDataset(x, y)
+            self.train_set = Subset(dataset, np.flatnonzero(~val).tolist())
+            self.val_set = Subset(dataset, np.flatnonzero(val).tolist())
+            self.train_Y, self.train_names = y[~val], names[~val]
+            self.val_Y, self.val_names = y[val], names[val]
             return
         if data_path is not None and str(data_path).lower().endswith('.npz'):
             if (self.dataset, self.case) != ('NTU', 0):

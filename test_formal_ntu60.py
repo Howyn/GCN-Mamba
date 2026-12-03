@@ -1,6 +1,7 @@
 """CPU regressions for held-out subjects, masked origins, and paired statistics."""
 
 import csv
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from data import NTUDataLoaders
+from audit_ntu60_train_ids import audit
+from data import NTUDataLoaders, load_ntu60_cs_npz
 from evaluate_frame_occlusion import sha256
 from evaluate_state_ablation import load_shared_sampling
 from frame_occlusion_report import FRAME_COUNTS
@@ -59,10 +61,38 @@ class FormalNTU60Test(unittest.TestCase):
         x = np.arange(len(y))[:, None, None]
         with patch('data.load_ntu60_cs_npz', return_value=(x, y, names)) as load:
             loader = NTUDataLoaders('NTU', 0, data_path='named.npz', subject_validation=True)
-        load.assert_called_once_with('named.npz', splits=('train',), include_names=True)
+        load.assert_called_once_with('named.npz', splits=('train',), include_names=True, train_id_manifest=None)
         np.testing.assert_array_equal(loader.train_names, names[:60])
         np.testing.assert_array_equal(loader.val_names, names[60:])
         self.assertFalse(hasattr(loader, 'test_set'))
+        self.assertIs(loader.train_set.dataset, loader.val_set.dataset)
+        self.assertEqual(int(loader.val_set[0][0].item()), 60)
+
+    def test_verified_train_ids_reuse_source_without_a_coordinate_copy(self):
+        names = ['S001C001P001R001A001', 'S001C001P009R001A002']
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'skes_available_name.txt').write_text('\n'.join(names), encoding='utf-8')
+            (root / 'performer.txt').write_text('1\n9\n', encoding='utf-8')
+            (root / 'label.txt').write_text('1\n2\n', encoding='utf-8')
+            (root / 'samples_with_missing_skeletons.txt').write_text('', encoding='utf-8')
+            source, index = root / 'data.npz', root / 'ids.npz'
+            x = np.ones((2, 300, 150), dtype=np.float32)
+            y = np.eye(60, dtype=np.uint8)[[0, 1]]
+            np.savez(source, x_train=x, y_train=y)
+            with (patch('data.NTU60_STATS', root), patch('audit_ntu60_train_ids.NTU60_STATS', root),
+                  patch('audit_ntu60_train_ids.load_sgn_preprocessing', return_value=nullcontext(None)),
+                  patch('audit_ntu60_train_ids.verified_sgn_sequence') as verify):
+                audit(source, root, index)
+                self.assertEqual([call.args[1] for call in verify.call_args_list], names)
+                self.assertLess(index.stat().st_size, 4096)
+                _, _, ids = load_ntu60_cs_npz(source, splits=('train',), include_names=True,
+                                              train_id_manifest=index)
+                self.assertEqual(ids.tolist(), names)
+                x[0, 0, 0] = 2
+                np.savez(source, x_train=x, y_train=y)
+                with self.assertRaisesRegex(ValueError, 'different coordinate or label export'):
+                    load_ntu60_cs_npz(source, splits=('train',), include_names=True, train_id_manifest=index)
 
     def test_recenter_uses_visible_coordinates_and_cancels_the_old_origin(self):
         # Actor 1 at synthetic frame 0 is masked. A visible actor-2 pose is earlier

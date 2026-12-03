@@ -182,7 +182,7 @@ MODE=explore
 
 - `audit` 复用历史权重，分别跑原 SGN 原点和可见原点，只用 seed 2026。`statistics/normalization_audit.csv` 提供各档、各方法及原参考帧可见或被遮子集的修正前后 Top-1。
 - `train-audit` 先以训练种子 1337 跑 160 轮，按内部验证选新权重。再固定该权重和 seed 2026 的采样窗口，在官方测试集对比原 SGN 原点和可见原点。训练日志在 `train-1337/train.log`，两份全量结果在 `original-origin/`、`visible-origin/`，对照结果在 `statistics/normalization_audit.csv`。
-- `formal` 从原始骨架构建只含官方训练分区的带 ID NPZ。使用被试 9、18、34、38 做内部验证，其余 16 人训练。三个训练种子 1337、1338、1339 均按干净内部验证 Top-1 选权重。训练阶段只读训练分区。方案固定后，才用官方测试分区和窗口种子 2026、2027、2028 跑配对评测。
+- `formal` 使用被试 9、18、34、38 做内部验证，其余 16 人训练。三个训练种子 1337、1338、1339 均按干净内部验证 Top-1 选权重。训练阶段只读训练分区。方案固定后，才用官方测试分区和窗口种子 2026、2027、2028 跑配对评测。
 
 原参考帧可见时，坐标继续使用原有原点。原参考帧被遮时，从首位人体的首个可见原始帧取第 2 个关节重新平移，首位人体完全不可见时使用其他可见人体。若窗外无人可见，缺失输入保留零值。插值仍只取可见端点。该修正保留干净序列重建的 SGN 人员槽位、轨迹及采样位置，因此实验仍属于已知掩码的离线固定采样设置。
 
@@ -203,4 +203,4 @@ MODE=train-audit  # audit 使用旧权重，formal 运行完整的多种子复�
 
 全量和统计成功后打印 `FORMAL_NTU60_OK` 并请求关机。需要保持实例运行时，在 `nohup` 前加 `AUTO_SHUTDOWN=0`。正式统计查看 `statistics/paired_summary.json` 和 `statistics/paired_by_condition.csv`。主指标是门控相对同输入插值的 30–50 帧 Top-1 平均差。置信区间以测试被试为重采样单位，条件是本次使用的训练权重及窗口集合。训练种子与遮挡种子的离散程度另行报告。
 
-首次运行需从原始骨架生成约 6.72 GiB 的训练缓存 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，后续实验直接复用。出现 `PREPARE train` 时，进度在 `run.log`，训练子目录会在数据准备完成后创建。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。
+如果已有 `ntu60/ntu/NTU60_CS_sgn_train_named.npz`，重训入口直接复用。否则从现有 CTR-GCN NPZ 读取训练坐标，逐条用原始骨架确认样本 ID，只保存小型索引 `ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz`。训练前校验当前训练坐标和标签的 SHA-256。`TRAIN_ID_AUDIT` 表示正在核对样本，`SUBJECT_TRAIN_START` 表示开始重训，进度均在 `run.log`。用 `ps -o pid,ppid,stat,etime,args -p "$(cat "$RUN/pid")" --ppid "$(cat "$RUN/pid")"` 核对启动脚本及子进程。

@@ -6,6 +6,7 @@ PY="$BASE/venv-ctr-infer/bin/python"
 RAW="$BASE/ntu60/nturgbd_raw/nturgb+d_skeletons"
 TEST="$BASE/ctr-gcn/data/ntu/NTU60_CS.npz"
 TRAIN="$BASE/ntu60/ntu/NTU60_CS_sgn_train_named.npz"
+TRAIN_IDS="$BASE/ntu60/ntu/CTR_NTU60_CS_verified_train_ids.npz"
 SHARED="$BASE/gcn-mamba-frame-occlusion.9PnZS5/seed2026"
 HISTORICAL="$BASE/gcn-mamba-t20-b64.TdSJbU/best.pth"
 RUN=$(cd -- "${1:?Usage: bash run_formal_ntu60_autodl.sh RUN_DIRECTORY [audit|train-audit|formal]}" && pwd)
@@ -48,11 +49,18 @@ audit_normalization() {
 }
 
 train_subject_split() {
-    if [[ ! -e "$TRAIN" ]]; then
-        echo "TRAIN_DATA_PREPARE_START $(date -Is) output=$TRAIN"
-        "$PY" -u prepare_ntu60_cs.py --train-only --raw-dir "$RAW" --output "$TRAIN"
-    else
+    local training_options
+    if [[ -f "$TRAIN" ]]; then
         echo "TRAIN_DATA_REUSE $(date -Is) file=$TRAIN"
+        training_options=(--data-path "$TRAIN")
+    else
+        if [[ ! -e "$TRAIN_IDS" ]]; then
+            echo "TRAIN_ID_AUDIT_START $(date -Is) data=$TEST index=$TRAIN_IDS"
+            "$PY" -u audit_ntu60_train_ids.py --data-path "$TEST" --raw-dir "$RAW" --output "$TRAIN_IDS"
+        fi
+        [[ -s "$TRAIN_IDS" ]]
+        echo "TRAIN_ID_REUSE $(date -Is) data=$TEST index=$TRAIN_IDS"
+        training_options=(--data-path "$TEST" --train-id-manifest "$TRAIN_IDS")
     fi
     local seed train_dir
     for seed in "$@"; do
@@ -61,7 +69,7 @@ train_subject_split() {
         echo "SUBJECT_TRAIN_START $(date -Is) seed=$seed output=$train_dir"
         "$PY" -u main_Mamba.py --train 1 --case 0 --seg 20 --subject-validation --batch-size 64 --max-epochs 160 \
             --workers 4 --lr 0.001 --weight-decay 0.0001 --seed "$seed" --output-dir "$train_dir" \
-            --data-path "$TRAIN" --checkpoint "$train_dir/best.pth" |& tee "$train_dir/train.log"
+            "${training_options[@]}" --checkpoint "$train_dir/best.pth" |& tee "$train_dir/train.log"
         grep -Eq "^SUBJECT_TRAIN_OK seed=$seed epochs=160 best_epoch=[1-9][0-9]*$" "$train_dir/train.log"
         [[ -s "$train_dir/best.pth" && -s "$train_dir/subject_split.npz" ]]
     done
