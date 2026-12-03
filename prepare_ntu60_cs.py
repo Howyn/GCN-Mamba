@@ -35,7 +35,7 @@ def load_sgn_preprocessing(scratch):
         os.chdir(original)
 
 
-def read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=False):
+def read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=False, capture_origin=False):
     read, denoise, translate = preprocessing
     logger = logging.getLogger('prepare_ntu60_raw_frames')
     raw = read(raw_dir, name, {}, logger, verbose=False, capture_frames=True)
@@ -56,10 +56,16 @@ def read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=False):
         if capture_tracks:
             track_ids = tracks[0][keep]
         joints, _ = denoise['remove_missing_frames'](name, joints, colors)
-    if not np.any(joints[:, :75]):
+    first_actor = np.any(joints[:, :75], axis=1)
+    if not first_actor.any():
         raise ValueError(f'{name}: no first actor after SGN preprocessing')
+    if capture_origin:
+        origin_frame = int(frames[first_actor.argmax(), 0])
+        if origin_frame < 0:
+            raise ValueError(f'{name}: SGN origin lacks an original frame ID')
     translated = translate([joints])[0]
-    return (translated, frames, track_ids) if capture_tracks else (translated, frames)
+    result = (translated, frames, track_ids) if capture_tracks else (translated, frames)
+    return (*result, origin_frame) if capture_origin else result
 
 
 def write_split(archive, split, names, raw_dir, preprocessing):
@@ -85,16 +91,16 @@ def write_split(archive, split, names, raw_dir, preprocessing):
             np.save(target, value, allow_pickle=False)
 
 
-def prepare(raw_dir, output):
+def prepare(raw_dir, output, train_only=False):
     if output.exists():
         raise FileExistsError(f'Output already exists: {output}')
     names = (NTU60_STATS / 'skes_available_name.txt').read_text().split()
+    train = [name for name in names if int(name[9:12]) in NTU60_TRAIN_SUBJECTS]
+    test = [] if train_only else [name for name in names if int(name[9:12]) not in NTU60_TRAIN_SUBJECTS]
     available = {path.stem for path in raw_dir.glob('*.skeleton')}
-    missing = sorted(set(names) - available)
+    missing = sorted(set(train + test) - available)
     if missing:
         raise FileNotFoundError(f'{raw_dir}: missing {len(missing)} required raw skeleton files, e.g. {missing[:3]}')
-    train = [name for name in names if int(name[9:12]) in NTU60_TRAIN_SUBJECTS]
-    test = [name for name in names if int(name[9:12]) not in NTU60_TRAIN_SUBJECTS]
     print(f'PREPARE raw={raw_dir} train={len(train)} test={len(test)} output={output}', flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.ntu60-build-', dir=output.parent) as temp:
@@ -102,7 +108,8 @@ def prepare(raw_dir, output):
         archive_path = scratch / 'dataset.npz'
         with load_sgn_preprocessing(scratch) as preprocessing, zipfile.ZipFile(archive_path, 'w') as archive:
             write_split(archive, 'train', train, raw_dir, preprocessing)
-            write_split(archive, 'test', test, raw_dir, preprocessing)
+            if not train_only:
+                write_split(archive, 'test', test, raw_dir, preprocessing)
         os.link(archive_path, output)
     print(f'PREPARE_OK {output}', flush=True)
 
@@ -111,8 +118,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--raw-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--train-only', action='store_true')
     args = parser.parse_args()
-    prepare(args.raw_dir.resolve(), args.output.resolve())
+    prepare(args.raw_dir.resolve(), args.output.resolve(), train_only=args.train_only)
 
 
 if __name__ == '__main__':

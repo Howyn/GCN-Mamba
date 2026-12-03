@@ -58,8 +58,9 @@ def native_view_slots(sequence, rng):
     return np.stack([slots[starts + rng.randint(duration, size=SEG)] for _ in range(VIEWS)])
 
 
-def verified_sgn_sequence(sequence, name, index, raw_dir, preprocessing, capture_tracks=False):
-    decoded = read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=capture_tracks)
+def verified_sgn_sequence(sequence, name, index, raw_dir, preprocessing, capture_tracks=False, capture_origin=False):
+    decoded = read_sgn_sequence(raw_dir, name, preprocessing, capture_tracks=capture_tracks,
+                                capture_origin=capture_origin)
     joints, frames = decoded[:2]
     n, channels = joints.shape
     if (n > len(sequence) or n != len(frames) or np.any(sequence[n:])

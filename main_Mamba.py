@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import MultiStepLR
-from data import NTUDataLoaders, AverageMeter
+from data import NTU60_VAL_SUBJECTS, NTUDataLoaders, AverageMeter
 import fit
 from util import make_dir, get_num_classes
 
@@ -37,9 +37,12 @@ parser.add_argument('--data-path', help='SGN H5 or CTR-GCN NTU60 X-Sub NPZ')
 parser.add_argument('--checkpoint', help='Path for the best checkpoint (or weights to test)')
 parser.add_argument('--test-batch-size', type=int, default=32, help='Source clips per five-view test batch')
 parser.add_argument('--seed', type=int, default=1337)
+parser.add_argument('--subject-validation', action='store_true', help='Train on the named NPZ with held-out subjects; do not load test data')
 
 
 def main(args):
+    if args.subject_validation and not args.train:
+        raise ValueError('--subject-validation is for training. Use the separate formal evaluation entry afterwards.')
     if not torch.cuda.is_available():
         raise SystemExit('GCN-Mamba requires CUDA with a working mamba_ssm installation.')
     from model_Mamba import GCN_Mamba
@@ -64,8 +67,10 @@ def main(args):
 
     model = model.cuda()
     print('******** \n', args, '\n********** \n')
-    ntu_loaders = NTUDataLoaders(args.dataset, args.case, seg=args.seg, data_path=args.data_path)
-    test_loader = ntu_loaders.get_test_loader(args.test_batch_size, args.workers, drop_last=False)
+    ntu_loaders = NTUDataLoaders(args.dataset, args.case, seg=args.seg, data_path=args.data_path,
+                                 subject_validation=args.subject_validation)
+    if not args.subject_validation:
+        test_loader = ntu_loaders.get_test_loader(args.test_batch_size, args.workers, drop_last=False)
     if not args.train:
         test(test_loader, model, checkpoint, lable_path, pred_path)
         return
@@ -93,6 +98,10 @@ def main(args):
 
 
     print('Train on %d samples, validate on %d samples' % (train_size, val_size))
+    if args.subject_validation:
+        split_path = osp.join(osp.dirname(osp.abspath(checkpoint)), 'subject_split.npz')
+        np.savez_compressed(split_path, train_ids=ntu_loaders.train_names, val_ids=ntu_loaders.val_names,
+                            val_subjects=NTU60_VAL_SUBJECTS, seed=args.seed)
 
     best_epoch = 0
     os.makedirs(osp.dirname(osp.abspath(checkpoint)), exist_ok=True)
@@ -129,6 +138,8 @@ def main(args):
                     'best': best,
                     'monitor': args.monitor,
                     'optimizer': optimizer.state_dict(),
+                    'training_seed': args.seed,
+                    'validation_subjects': NTU60_VAL_SUBJECTS if args.subject_validation else None,
                 }, checkpoint)
                 earlystop_cnt = 0
             else:
@@ -145,7 +156,10 @@ def main(args):
         print('Save train and validation log into into %s' % csv_file)
 
     ### Test
-    test(test_loader, model, checkpoint, lable_path, pred_path)
+    if args.subject_validation:
+        print(f'SUBJECT_TRAIN_OK seed={args.seed} epochs={args.max_epochs} best_epoch={best_epoch}', flush=True)
+    else:
+        test(test_loader, model, checkpoint, lable_path, pred_path)
 
 
 def train_batch(inputs, target, model, criterion, optimizer):
@@ -203,6 +217,7 @@ def validate(val_loader, model, criterion):
 def load_model_weights(model, checkpoint):
     weights = torch.load(checkpoint, map_location='cpu', weights_only=True)
     model.load_state_dict(weights.get('state_dict', weights), strict=True)
+    return {key: weights.get(key) for key in ('epoch', 'training_seed', 'validation_subjects')}
 
 
 def test(test_loader, model, checkpoint, lable_path, pred_path):

@@ -7,6 +7,27 @@ import torch
 from torch.nn import functional as F
 
 
+def recenter_visible_poses(sequences, raw_frames, origin_frames, starts, widths):
+    """Remove the shared SGN translation from an occluded reference using a visible joint."""
+    affected = (origin_frames >= starts) & (origin_frames < starts + widths)
+    if not affected.any():
+        return sequences
+    recentered = sequences.copy()
+    for i in np.flatnonzero(affected):
+        frames = raw_frames[i]
+        visible = (frames >= 0) & ((frames < starts[i]) | (frames >= starts[i] + widths[i]))
+        candidates = np.flatnonzero(visible)
+        source = sequences[i].reshape(-1, 25, 3)
+        target = recentered[i].reshape(-1, 25, 3)
+        target.fill(0.)
+        if candidates.size:
+            first_actor = candidates[candidates % 2 == 0]
+            anchors = first_actor if first_actor.size else candidates
+            anchor = anchors[frames[anchors].argmin()]
+            target[candidates] = source[candidates] - source[anchor, 1]
+    return recentered
+
+
 def interpolate_targets(poses, frames, tracks, targets, start, width):
     values = np.zeros_like(poses[targets])
     filled = np.zeros(len(targets), dtype=bool)

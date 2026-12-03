@@ -9,10 +9,11 @@ from pathlib import Path
 
 NTU60_TRAIN_SUBJECTS = (1, 2, 4, 5, 8, 9, 13, 14, 15, 16,
                         17, 18, 19, 25, 27, 28, 31, 34, 35, 38)
+NTU60_VAL_SUBJECTS = (9, 18, 34, 38)
 NTU60_STATS = Path(__file__).resolve().parent / 'data' / 'ntu' / 'statistics'
 
 
-def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test')):
+def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test'), include_names=False):
     """Read SGN-compatible CTR-GCN coordinates in their original order."""
     subjects = np.loadtxt(NTU60_STATS / 'performer.txt', dtype=int)
     labels = np.loadtxt(NTU60_STATS / 'label.txt', dtype=int) - 1
@@ -86,6 +87,10 @@ def load_ntu60_cs_npz(path, audit=False, splits=('train', 'test')):
                       f'label_order={order} removed_empty={removed} sample_ids={ids}', flush=True)
                 audit_coordinates(x, split)
             arrays.extend((x, y))
+            if include_names:
+                if names is None:
+                    raise ValueError(f'{split}: canonical sample IDs are required. Rebuild from named raw skeletons.')
+                arrays.append(names)
     return tuple(arrays)
 
 
@@ -148,15 +153,16 @@ class NTUDataset(Dataset):
         return [self.x[index], int(self.y[index])]
 
 class NTUDataLoaders(object):
-    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None):
+    def __init__(self, dataset ='NTU', case = 0, aug = 1, seg = 30, data_path=None, subject_validation=False):
         self.dataset = dataset
         self.case = case
         self.aug = aug
         self.seg = seg
-        self.create_datasets(data_path)
+        self.create_datasets(data_path, subject_validation)
         self.train_set = NTUDataset(self.train_X, self.train_Y)
         self.val_set = NTUDataset(self.val_X, self.val_Y)
-        self.test_set = NTUDataset(self.test_X, self.test_Y)
+        if not subject_validation:
+            self.test_set = NTUDataset(self.test_X, self.test_Y)
 
     def get_train_loader(self, batch_size, num_workers):
         if self.aug == 0:
@@ -187,7 +193,18 @@ class NTUDataLoaders(object):
     def get_test_size(self):
         return len(self.test_Y)
 
-    def create_datasets(self, data_path=None):
+    def create_datasets(self, data_path=None, subject_validation=False):
+        if subject_validation:
+            if (self.dataset, self.case) != ('NTU', 0) or not data_path or not str(data_path).lower().endswith('.npz'):
+                raise ValueError('Subject validation requires the named NTU60 X-Sub NPZ and --case 0')
+            self.metric = 'CS'
+            x, y, names = load_ntu60_cs_npz(data_path, splits=('train',), include_names=True)
+            val = np.isin([int(name[9:12]) for name in names], NTU60_VAL_SUBJECTS)
+            if len(set(y[val])) != 60 or len(set(y[~val])) != 60:
+                raise ValueError('The subject validation split must cover all 60 classes on each side')
+            self.train_X, self.train_Y, self.train_names = x[~val], y[~val], names[~val]
+            self.val_X, self.val_Y, self.val_names = x[val], y[val], names[val]
+            return
         if data_path is not None and str(data_path).lower().endswith('.npz'):
             if (self.dataset, self.case) != ('NTU', 0):
                 raise ValueError('The CTR-GCN NPZ adapter requires NTU60 X-Sub (--case 0)')

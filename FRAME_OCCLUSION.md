@@ -175,3 +175,28 @@ MODE=explore
 将上面命令的最后一个模式参数换成 `interpolation-gate`。该模式对比原版 `A`、只用单个视角的可见采样帧补缺口 `A_interpolation_sampled`、原始时间轴插值 `A_interpolation` 和插值加状态写入门控 `A_interpolation_gated`。后两组共用完全相同的补齐坐标和编码特征。门控仅在成功补齐的 token 上将 Mamba 的输入写入系数 B 乘以 `0.5`。状态转移、读出和速度计算走原规则，缺少两端观测而继续置零的位置也走原规则。每档首个实际推理批次以系数 `1.0` 核对显式扫描与原生 Mamba 的输出。
 
 建议将目录前缀和记录文件分别设为 `gcn-mamba-interpolation-gate.XXXXXX` 和 `gcn-mamba-interpolation-gate-last-run.txt`，方便区分两次运行。全量成功标志是 `ABLATION_OK samples=16487 conditions=6 methods=4`。`gain_vs_interpolation_pp` 用于查看门控和采样帧插值相对原始时间轴插值的逐档差值。
+
+## 可见原点审计与正式复测
+
+`run_formal_ntu60_autodl.sh` 支持两种模式，沿用原始测试 NPZ、保存的五视角采样和 seed 2026 的逐样本窗口。
+
+- `audit` 复用历史权重，分别跑原 SGN 原点和可见原点，只用 seed 2026。`statistics/normalization_audit.csv` 提供各档、各方法及原参考帧可见或被遮子集的修正前后 Top-1。
+- `formal` 从原始骨架构建只含官方训练分区的带 ID NPZ。使用被试 9、18、34、38 做内部验证，其余 16 人训练。三个训练种子 1337、1338、1339 均按干净内部验证 Top-1 选权重。训练阶段只读训练分区。方案固定后，才用官方测试分区和窗口种子 2026、2027、2028 跑配对评测。
+
+原参考帧可见时，坐标继续使用原有原点。原参考帧被遮时，从首位人体的首个可见原始帧取第 2 个关节重新平移，首位人体完全不可见时使用其他可见人体。若窗外无人可见，缺失输入保留零值。插值仍只取可见端点。该修正保留干净序列重建的 SGN 人员槽位、轨迹及采样位置，因此实验仍属于已知掩码的离线固定采样设置。
+
+```bash
+MODE=audit  # 正式重训和复测改为 formal
+(
+  set -e
+  BASE=/root/autodl-tmp
+  cd "$BASE/GCN-Mamba"
+  git pull --ff-only https://github.com/Howyn/GCN-Mamba.git main
+  RUN=$(mktemp -d "$BASE/gcn-mamba-${MODE}.XXXXXX")
+  printf '%s\n' "$RUN" > "$BASE/gcn-mamba-${MODE}-last-run.txt"
+  nohup bash run_formal_ntu60_autodl.sh "$RUN" "$MODE" > "$RUN/launcher.log" 2>&1 < /dev/null &
+  echo "后台 PID $!，结果目录 $RUN"
+)
+```
+
+全量和统计成功后打印 `FORMAL_NTU60_OK` 并请求关机。需要保持实例运行时，在 `nohup` 前加 `AUTO_SHUTDOWN=0`。正式统计查看 `statistics/paired_summary.json` 和 `statistics/paired_by_condition.csv`。主指标是门控相对同输入插值的 30–50 帧 Top-1 平均差。置信区间以测试被试为重采样单位，条件是本次使用的训练权重及窗口集合。训练种子与遮挡种子的离散程度另行报告。

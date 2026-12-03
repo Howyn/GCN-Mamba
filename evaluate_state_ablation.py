@@ -13,15 +13,15 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from data import load_ntu60_cs_npz
+from data import NTU60_VAL_SUBJECTS, load_ntu60_cs_npz
 from evaluate_aclnet_occlusion import read_windows
-from evaluate_frame_occlusion import (N_TEST, SEG, VIEWS, apply_windows, input_views, sha256,
+from evaluate_frame_occlusion import (N_TEST, SEG, VIEWS, apply_windows, input_views, mask_windows, sha256,
                                       test_names, verified_sgn_sequence)
 from frame_occlusion_report import FRAME_COUNTS, write_csv
 from main_Mamba import load_model_weights
 from prepare_ntu60_cs import load_sgn_preprocessing
 from state_ablation import (cadence_and_elapsed, gated_write_scan, interpolated_views, masked_scan, prepare_scan,
-                            repaired_velocity, sampled_interpolated_views)
+                            recenter_visible_poses, repaired_velocity, sampled_interpolated_views)
 
 
 PROFILES = {
@@ -85,6 +85,51 @@ def load_protocol(args, names, labels):
     return names, labels, selected, by_condition, predictions, identities
 
 
+def load_shared_sampling(args, names, labels):
+    """Keep the saved view draws and seed 2026 windows while allowing new checkpoints."""
+    directory = args.shared_sampling
+    manifest = directory / 'mask_manifest.csv'
+    sampling_file = directory / 'sampling.npz'
+    previous = json.loads((directory / 'summary.json').read_text(encoding='utf-8'))
+    data_hash = sha256(args.data_path)
+    with np.load(sampling_file, allow_pickle=False) as archive:
+        sampling = dict(archive)
+    if (not previous.get('full_xsub') or previous.get('views') != VIEWS or previous.get('frames_per_view') != SEG
+            or previous.get('data_sha256') != data_hash or str(sampling['data_sha256']) != data_hash
+            or int(sampling['sampling_seed']) != previous.get('sampling_seed')
+            or sha256(manifest) != previous.get('mask_manifest_sha256')
+            or not np.array_equal(sampling['sample_ids'], names) or not np.array_equal(sampling['labels'], labels)
+            or any(sampling[key].shape != (len(names), VIEWS, SEG) for key in ('person_slots', 'view_raw_frames'))):
+        raise ValueError('Shared sampling differs from the audited NTU60 test data or view configuration')
+    saved, _ = read_windows(manifest)
+    limit = args.limit or len(names)
+    names, labels = names[:limit], labels[:limit]
+    lengths = sampling['observed_raw_frames'][:limit].max(axis=1) + 1
+    if (lengths < 1).any():
+        raise ValueError('A test sample has no observed raw frames')
+    windows = {}
+    path = args.output / 'mask_manifest.csv'
+    with path.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(('sample_id', 'label', 'seed', 'nominal_frames', 'raw_length', 'start_raw_0based',
+                         'actual_frames'))
+        for seed, frames in [(0, 0)] + [(seed, n) for seed in args.mask_seeds for n in FRAME_COUNTS[1:]]:
+            if (seed, frames) in saved:
+                rows = np.array([saved[seed, frames][name] for name in names])
+                if not np.array_equal(rows[:, 0], labels):
+                    raise ValueError('Shared mask labels disagree with saved sampling')
+                starts, widths = rows[:, 1], rows[:, 2]
+            else:
+                starts, widths = mask_windows(names, lengths, frames, seed)
+            windows[seed, frames] = starts, widths
+            writer.writerows((name, y, seed, frames, length, start, width)
+                             for name, y, length, start, width in zip(names, labels, lengths, starts, widths))
+    identities = dict(data_sha256=data_hash, checkpoint_sha256=sha256(args.checkpoint),
+                      sampling_sha256=sha256(sampling_file), mask_manifest_sha256=sha256(path))
+    selected = {k: sampling[k][:limit] for k in ('person_slots', 'view_raw_frames')}
+    return names, labels, selected, windows, None, identities
+
+
 def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
     slots = sampling['person_slots']
     raw_views = sampling['view_raw_frames']
@@ -93,10 +138,12 @@ def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
     if include_timeline:
         raw_frames = np.full((len(x), 2 * x.shape[1]), -1, dtype=np.int16)
         raw_tracks = np.full_like(raw_frames, -1)
-        timeline = raw_frames, raw_tracks
+        origin_frames = np.empty(len(x), dtype=np.int16)
+        timeline = raw_frames, raw_tracks, origin_frames
     with TemporaryDirectory(prefix='gcn-mamba-tracks-') as tmp, load_sgn_preprocessing(Path(tmp)) as preprocessing:
         for i, name in enumerate(names):
-            _, frames, ids = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing, capture_tracks=True)
+            _, frames, ids, *origin = verified_sgn_sequence(x[i], name, i, raw_dir, preprocessing,
+                                                            capture_tracks=True, capture_origin=include_timeline)
             valid = slots[i] >= 0
             sampled = slots[i, valid]
             if (np.any(sampled >= frames.size) or np.any(ids.reshape(-1)[sampled] < 0)
@@ -106,6 +153,7 @@ def rebuild_view_tracks(x, names, sampling, raw_dir, include_timeline=False):
             if include_timeline:
                 raw_frames[i, :frames.size] = frames.ravel()
                 raw_tracks[i, :ids.size] = ids.ravel()
+                origin_frames[i] = origin[0]
             if (i + 1) % 1000 == 0 or i + 1 == len(names):
                 print(f'RAW_TRACK_MAP {i + 1}/{len(names)}', flush=True)
     return tracks, timeline
@@ -188,7 +236,8 @@ def score_batch(model, batch, frame_ids, tracks, missing, starts, methods, decay
 
 
 @torch.inference_mode()
-def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, methods, decay, timeline=None):
+def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, methods, decay, timeline=None,
+                      visible_origin=False):
     slots = sampling['person_slots']
     times = sampling['view_raw_frames']
     missing = apply_windows(times, starts, widths)
@@ -199,13 +248,17 @@ def predict_condition(model, x, sampling, tracks, starts, widths, batch_size, me
     tick = perf_counter()
     for i in range(0, len(x), batch_size):
         take = slice(i, i + batch_size)
-        batch = input_views(x[take], slots[take], missing[take])
+        sequences = x[take]
+        if visible_origin:
+            raw_frames, _, origin = timeline
+            sequences = recenter_visible_poses(sequences, raw_frames[take], origin[take], starts[take], widths[take])
+        batch = input_views(sequences, slots[take], missing[take])
         verify_clean = clean and i == 0
         interpolated = None
         sampled = None
         if timeline is not None and (missing[take].any() or verify_clean):
-            raw_frames, raw_tracks = timeline
-            interpolated = interpolated_views(batch, x[take], slots[take], missing[take], raw_frames[take],
+            raw_frames, raw_tracks = timeline[:2]
+            interpolated = interpolated_views(batch, sequences, slots[take], missing[take], raw_frames[take],
                                               raw_tracks[take], starts[take], widths[take])
             if 'A_interpolation_sampled' in methods:
                 sampled = sampled_interpolated_views(batch, times[take], tracks[take], missing[take], starts[take],
@@ -251,7 +304,8 @@ def export_results(out, rows, identities, args, n, clean_difference):
                    frames_per_view=SEG, profile=args.profile, reference=str(args.reference),
                    decay_per_raw_frame=args.decay_per_raw_frame if args.profile == 'original' else 0.,
                    clean_max_abs_logit_diff_first_batch=clean_difference, clean_top1_shared=True,
-                   baseline_prediction_parity_all_conditions=True, precision='fp32, TF32 disabled', table=table)
+                   baseline_prediction_parity_all_conditions=args.reference is not None,
+                   precision='fp32, TF32 disabled', table=table)
     if 'A_interpolation' in PROFILES[args.profile]:
         summary['interpolation'] = ('Offline linear interpolation of SGN-preprocessed coordinates on original frame '
                                     'timestamps, using nearest visible poses with the same original Kinect track ID '
@@ -268,7 +322,8 @@ def evaluate(args):
     from model_Mamba import GCN_Mamba
 
     x, y = load_ntu60_cs_npz(args.data_path, splits=('test',))
-    names, labels, sampling, windows, reference, identities = load_protocol(args, test_names(args.data_path, y), y)
+    loader = load_shared_sampling if args.shared_sampling is not None else load_protocol
+    names, labels, sampling, windows, reference, identities = loader(args, test_names(args.data_path, y), y)
     x = x[:len(names)]
     methods = PROFILES[args.profile]
     tracks, timeline = rebuild_view_tracks(x, names, sampling, args.raw_dir,
@@ -278,20 +333,33 @@ def evaluate(args):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     model = GCN_Mamba(60, 'NTU', SEG, SimpleNamespace(train=0, batch_size=args.batch_size)).cuda().eval()
-    load_model_weights(model, args.checkpoint)
+    provenance = load_model_weights(model, args.checkpoint)
+    if args.shared_sampling is not None:
+        held_out = tuple(provenance['validation_subjects'] or ())
+        independent = held_out == NTU60_VAL_SUBJECTS and provenance['training_seed'] is not None
+        if not independent and not args.allow_historical_weights:
+            raise ValueError('The shared-sampling run requires an internal-validation checkpoint. '
+                             'Use --allow-historical-weights only for the exploratory normalization audit.')
+        identities.update(checkpoint_provenance=provenance, independent_validation=independent,
+                          normalization='visible_origin' if args.visible_origin else 'original_sgn',
+                          sampling_reference=str(args.shared_sampling))
     rows = []
     with (args.output / 'predictions.csv').open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
-        writer.writerow(('method', 'sample_id', 'label', 'seed', 'frames', 'prediction', 'correct'))
+        writer.writerow(('method', 'sample_id', 'label', 'seed', 'frames', 'prediction', 'correct',
+                         'original_origin_occluded'))
         for (seed, frames), (starts, widths) in windows.items():
             print(f'CONDITION_START seed={seed} frames={frames} samples={len(names)}', flush=True)
             predictions, clean_difference, seconds = predict_condition(
                 model, x, sampling, tracks, starts, widths, args.batch_size, methods, args.decay_per_raw_frame,
-                timeline=timeline)
-            different = np.flatnonzero(predictions['A'] != reference[seed, frames])
-            if different.size:
-                raise RuntimeError(f'A differs from the saved baseline at {different.size} predictions '
-                                   f'for {frames} frames, first {names[different[0]]}')
+                timeline=timeline, visible_origin=args.visible_origin)
+            if reference is not None:
+                different = np.flatnonzero(predictions['A'] != reference[seed, frames])
+                if different.size:
+                    raise RuntimeError(f'A differs from the saved baseline at {different.size} predictions '
+                                       f'for {frames} frames, first {names[different[0]]}')
+            origin_covered = (apply_windows(timeline[2], starts, widths) if timeline is not None
+                              else np.zeros(len(labels), dtype=bool))
             scores = {method: float(100 * np.mean(pred == labels)) for method, pred in predictions.items()}
             if frames == 0:
                 reference_clean = scores['A']
@@ -303,9 +371,11 @@ def evaluate(args):
                             for name in ('freeze', 'velocity', 'interpolation') if f'A_{name}' in scores}
                 rows.append(dict(method=method, seed=seed, frames=frames, samples=len(names), top1=score,
                                  drop_pp=reference_clean-score, gain_vs_a_pp=score-scores['A'],
-                                 **controls, condition_seconds=seconds))
-                writer.writerows((method, name, y, seed, frames, p, int(y == p))
-                                 for name, y, p in zip(names, labels, pred))
+                                 **controls, origin_occluded_samples=int(origin_covered.sum()),
+                                 top1_origin_occluded=float(100 * np.mean(pred[origin_covered] == labels[origin_covered]))
+                                 if origin_covered.any() else '', condition_seconds=seconds))
+                writer.writerows((method, name, y, seed, frames, p, int(y == p), int(covered))
+                                 for name, y, p, covered in zip(names, labels, pred, origin_covered))
                 print(f'ABLATION seed={seed} method={method} frames={frames} top1={score:.3f} '
                       f'gain_vs_a={score-scores["A"]:+.3f}', flush=True)
     export_results(args.output, rows, identities, args, len(names), parity_error)
@@ -314,14 +384,21 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('data-path', 'raw-dir', 'checkpoint', 'reference', 'output'):
+    for key in ('data-path', 'raw-dir', 'checkpoint', 'output'):
         parser.add_argument('--' + key, type=Path, required=True)
+    protocol = parser.add_mutually_exclusive_group(required=True)
+    protocol.add_argument('--reference', type=Path)
+    protocol.add_argument('--shared-sampling', type=Path)
+    parser.add_argument('--visible-origin', action='store_true')
+    parser.add_argument('--allow-historical-weights', action='store_true')
     parser.add_argument('--mask-seeds', '--mask-seed', type=int, nargs='+', default=[2026])
     parser.add_argument('--profile', choices=PROFILES, default='original')
     parser.add_argument('--batch-size', type=int, default=32)
     parser.add_argument('--decay-per-raw-frame', type=float, default=0.05)
     parser.add_argument('--limit', type=int)
     args = parser.parse_args()
+    if args.visible_origin and (args.shared_sampling is None or 'A_interpolation' not in PROFILES[args.profile]):
+        parser.error('--visible-origin requires shared sampling and an interpolation profile')
     if (args.batch_size < 1 or not math.isfinite(args.decay_per_raw_frame) or args.decay_per_raw_frame <= 0
             or any(seed < 1 for seed in args.mask_seeds) or len(set(args.mask_seeds)) != len(args.mask_seeds)
             or (args.limit is not None and not 1 <= args.limit <= N_TEST)):
