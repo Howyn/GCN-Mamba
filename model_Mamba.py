@@ -32,6 +32,11 @@ class GCN_Mamba(nn.Module):
         self.fc = nn.Linear(self.dim1 * 2, num_classes)
 		##### added:
         self.mamba = Mamba(d_model=self.dim1)
+        self.geometry_write = None
+        if getattr(args, 'geometry_write', False):
+            from geometry_write import GeometryWrite
+
+            self.geometry_write = GeometryWrite()
 
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
@@ -86,9 +91,11 @@ class GCN_Mamba(nn.Module):
 
         return output
 
-    def forward(self, input):
+    def forward(self, input, reference_mask=None):
         tokens, temporal = self.encode_tokens(input)
-        return self.classify_tokens(self.mamba(tokens), temporal)
+        scanned = (self.mamba(tokens) if self.geometry_write is None
+                   else self.geometry_write(self.mamba, tokens, input, reference_mask))
+        return self.classify_tokens(scanned, temporal)
 
     def one_hot(self, bs, spa, tem):
 

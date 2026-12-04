@@ -41,6 +41,7 @@ parser.add_argument('--seed', type=int, default=1337)
 parser.add_argument('--subject-validation', action='store_true', help='Train on the named NPZ with held-out subjects; do not load test data')
 parser.add_argument('--train-id-manifest', help='Verified training row IDs for an existing CTR-GCN NPZ')
 parser.add_argument('--raw-train-dir', help='Decode the official NTU60 training skeletons in memory')
+parser.add_argument('--geometry-write', action='store_true', help='Train with geometry-conditioned Mamba writes')
 
 
 def main(args):
